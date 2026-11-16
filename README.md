@@ -5,6 +5,7 @@ Prima di affidare la vostra puntualità (e la vostra sanità mentale) a questo s
 ### 1. I Dati non sono farina del nostro sacco 🌾
 Tutto ciò che vedete brillare sullo schermo è gentilmente offerto dalle API di **TPL FVG**.
 Loro sono i veri detentori della conoscenza (e dei dati). Noi siamo solo umili apprendisti stregoni che cercano di interpretare i segnali nella sfera di cristallo digitale.
+Una mano ce la dà anche [BusOne](https://busone.app), che pubblica orari e posizioni in formato aperto.
 Quindi: **I dati sono di proprietà di TPL FVG**. Noi ci limitiamo a renderli... *più magici*. 🌑
 
 ### 2. "Errare humanum est, perseverare è il Bus Mago" 🤖

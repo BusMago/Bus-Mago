@@ -28,6 +28,7 @@ jobs:
       # vuoto o non copre tutte le fermate; non riscrive se nulla è cambiato.
       - run: python tools/build-static-transit.py
       - run: node test-static-transit.cjs
+      - run: node test-polling.cjs
       - name: Commit se i dati sono cambiati
         run: |
           if git diff --quiet -- stops.js trips.json; then

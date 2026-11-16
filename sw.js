@@ -1,5 +1,5 @@
 // Incrementa questo valore ad ogni deploy per invalidare la cache degli utenti
-const CACHE_NAME = 'bus-mago-cache-v23';
+const CACHE_NAME = 'bus-mago-cache-v24';
 
 // Immagini e font: cache-first (cambiano raramente, utili offline)
 const STATIC_IMAGES = [
@@ -66,8 +66,8 @@ function cachePut(request, response) {
 self.addEventListener('fetch', (event) => {
   const url = event.request.url;
 
-  // Lascia passare le richieste esterne dinamiche (tile OSM, API TPL FVG)
-  if (url.includes('tile.openstreetmap.org') || url.includes('tplfvg.it')) {
+  // Lascia passare le richieste esterne dinamiche (tile OSM, API TPL FVG, feed BusOne)
+  if (url.includes('tile.openstreetmap.org') || url.includes('tplfvg.it') || url.includes('busone.app')) {
     return;
   }
 
