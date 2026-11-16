@@ -1143,7 +1143,10 @@ class BusMagoApp {
   }
 
   compactStopCache() {
-    const now = Date.now();
+    // Un minuto di grazia oltre la scadenza: la voce scaduta è il ripiego di
+    // fetchStopRuns su timeout/errore e la fonte del pannello fermata fra due
+    // cicli. Cancellarla subito (un ciclo dura più del TTL) li lasciava vuoti.
+    const now = Date.now() - 60000;
     Object.keys(this.state.stopCache.entries).forEach(key => {
       if (this.state.stopCache.entries[key].expiresAt < now) {
         delete this.state.stopCache.entries[key];

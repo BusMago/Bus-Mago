@@ -1,0 +1,41 @@
+name: Aggiorna dati GTFS
+
+# Rigenera stops.js e trips.json dal feed GTFS. Il client scarta trips.json a
+# 45 giorni da "generated": senza questa esecuzione periodica il pacchetto scade.
+on:
+  schedule:
+    - cron: '17 3 * * 1' # ogni lunedì, 03:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: gtfs
+  cancel-in-progress: false
+
+jobs:
+  rigenera:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install requests
+      # Lo script fallisce (senza scrivere) se il feed produce un pacchetto
+      # vuoto o non copre tutte le fermate; non riscrive se nulla è cambiato.
+      - run: python tools/build-static-transit.py
+      - run: node test-static-transit.cjs
+      - name: Commit se i dati sono cambiati
+        run: |
+          if git diff --quiet -- stops.js trips.json; then
+            echo "Nessuna modifica ai dati statici"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add stops.js trips.json
+          git commit -m "Aggiornamento automatico dati GTFS statici"
+          git push

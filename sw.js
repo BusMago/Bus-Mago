@@ -1,5 +1,5 @@
 // Incrementa questo valore ad ogni deploy per invalidare la cache degli utenti
-const CACHE_NAME = 'bus-mago-cache-v22';
+const CACHE_NAME = 'bus-mago-cache-v23';
 
 // Immagini e font: cache-first (cambiano raramente, utili offline)
 const STATIC_IMAGES = [
@@ -17,7 +17,7 @@ const STATIC_IMAGES = [
 ];
 
 // File app: stale-while-revalidate (serviti subito dalla cache, aggiornati in
-// background). trips.json NON è qui: 564 KB che servono solo al matcher statico
+// background). trips.json NON è qui: ~1,9 MB che servono solo al matcher statico
 // in background, si mette in cache al primo uso reale.
 const APP_FILES = [
   './',
