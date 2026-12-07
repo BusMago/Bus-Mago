@@ -170,17 +170,28 @@ const resetCycleState = () => {
   }
 
   // --- Runs: riconosce la corsa senza matricola, ignora le altre
-  const ref = run(seenAt, 8, 'V1');
-  const fastRun = { ...ref, Vehicle: null, Race: '999', Latitude: at(8).lat + 0.0005 };
-  assert.equal(app.matchRun([{ ...fastRun, Time: '2026-11-16T00:00:00' }, { ...fastRun, IsStarted: false }], ref, [at(8).lat, at(8).lng]), null);
-  assert.equal(app.matchRun([{ ...fastRun, Latitude: at(8).lat + 0.05 }], ref, [at(8).lat, at(8).lng]), null, 'troppo lontana');
-  assert.equal(app.matchRun([fastRun], ref, [at(8).lat, at(8).lng]), fastRun);
+  const tracked = app.state.lastEnrichedBuses.find(b => b.vehicle === 'V1');
+  const lastMinute = fixture.entry[3] + times[seenAt];
+  const fastRun = { ...run(seenAt, 8, null), Race: '999', Latitude: at(8).lat + 0.0005 };
+  assert.equal(app.matchRun([{ ...fastRun, Time: `2026-11-16T${hhmm(lastMinute + 12)}:00` }, { ...fastRun, IsStarted: false }], tracked, lastMinute), null);
+  assert.equal(app.matchRun([{ ...fastRun, Latitude: at(8).lat + 0.05 }], tracked, lastMinute), null, 'troppo lontana');
+  assert.equal(app.matchRun([fastRun], tracked, lastMinute), fastRun);
+  // in ritardo: si chiede dove l'orario programmato non è ancora passato
+  const RealDate = context.Date || vm.runInContext('Date', context);
+  const late10 = new RealDate(); late10.setHours(0, fixture.entry[3] + times[12], 0, 0);
+  vm.runInContext('globalThis.__D = Date', context);
+  context.__now = late10.getTime();
+  vm.runInContext('Date = class extends __D { constructor(...a) { a.length ? super(...a) : super(__now); } }', context);
+  const query = app.getRunsQuery(tracked);
+  vm.runInContext('Date = __D', context);
+  assert(fixture.pattern.map(String).indexOf(query.code) > 12 && query.minute > fixture.entry[3] + times[12]);
   // e il giro mrcruns successivo, in ritardo, non la riporta indietro
   app.state.selectedVehicleKey = 'V1';
   const followed = app.getFastBus();
   resetCycleState();
+  const followIndex = fixture.pattern.indexOf(followed.targetStop);
   const followStop = followed.targetStop;
-  const followIndex = fixture.pattern.indexOf(followStop);
+  app.getRunsQuery = () => ({ code: followStop, minute: fixture.entry[3] + times[followIndex] });
   stopResponses = { [followStop]: [run(followIndex, 8, 'V1')] };
   runsResponses = { [followStop]: [{ ...run(followIndex, 9, null), Race: '999' }] };
   await app.refreshFastVehicle(new AbortController().signal);
@@ -191,7 +202,21 @@ const resetCycleState = () => {
   assert.deepEqual(late.find(b => b.vehicle === 'V1').coords, fastCoords);
   app.state.selectedVehicleKey = null;
   app._fastFix = null;
+  delete app.getRunsQuery;
   runsResponses = {};
+
+  // --- cambio di fonte: il salto di ritardo non diventa velocità
+  const track = Object.keys(app.state.routeLayers).find(k => app.getTrackGeometry(k) && app.getTrackGeometry(k).total > 2000);
+  const lineGeom = app.getTrackGeometry(track);
+  const onTrack = (s, fixEvery) => { const q = app.trackPointAt(lineGeom, s, 0);
+    return { lineCode: track.split('_')[0], destination: track.slice(track.indexOf('_') + 1), coords: [q.lat, q.lng], fixEvery }; };
+  app.feedAnimatorFix(onTrack(200), 'VEL', true);
+  app.feedAnimatorFix(onTrack(400, CONFIG.RUNS.FIX_EVERY_S), 'VEL', true);
+  assert.equal(app.state.anim.byKey.VEL.speed, null);
+  app.state.anim.byKey.VEL.lastFixAt -= 10000;
+  app.feedAnimatorFix(onTrack(450, CONFIG.RUNS.FIX_EVERY_S), 'VEL', true);
+  assert(Math.abs(app.state.anim.byKey.VEL.speed - 5) < 1);
+  delete app.state.anim.byKey.VEL;
 
   // --- andata e ritorno sulla stessa strada: la proiezione resta sul suo ramo
   const road = [];
@@ -201,6 +226,17 @@ const resetCycleState = () => {
   const back = app.projectNear(outAndBack, 45.65, 13.772, total * 0.85, 500, 35);
   assert(Math.abs(back.s - total * 0.9) < 2, 'ritorno confuso con andata');
   assert(app.projectNear(outAndBack, 45.65, 13.772, null, 0, 35).s < total / 2);
+
+  // --- linea spenta vista di passaggio: se sparisce non fa ripartire un giro
+  const other = configs.find(c => c.code !== fixture.lineCode && /^\d+$/.test(c.code));
+  stopResponses = { [String(fixture.pattern[seenAt])]: [run(seenAt, busAt, 'V1'), { ...run(seenAt, busAt, 'SPENTA'), LineCode: other.code }] };
+  resetCycleState();
+  await app.refreshData();
+  assert(app.state.lastEnrichedBuses.some(b => b.vehicle === 'SPENTA'));
+  stopResponses = { [String(fixture.pattern[seenAt])]: [run(seenAt, busAt, 'V1')] };
+  resetCycleState();
+  await app.refreshData();
+  assert.equal(app._recoverLines.size, 0);
 
   // --- vettura sparita: la linea torna per un ciclo al campionamento completo
   stopResponses = {};
@@ -267,6 +303,69 @@ const resetCycleState = () => {
   await app.refreshData();
   assert.equal(app.state.connection.consecutiveErrors, 1, 'un ciclo senza risposte TPL resta un errore');
   assert(app.state.lastEnrichedBuses.some(b => b.vehicle === 'H1' && b.provisional));
+
+  // --- fine corsa: resta in sosta con la prossima partenza, non un guasto di rete
+  tplDown = false;
+  busoneFeed = { entity: [] };
+  app._busone.hints = new Map();
+  const endCode = String(fixture.pattern[seenAt]);
+  const render = () => app.renderCycle({}, app.state.refreshControl.requestSeq);
+  const arrive = async () => {
+    app.state.lastEnrichedBuses = [];
+    app._tripPos.clear();
+    app.state.stopCache.entries[endCode] = { data: [], expiresAt: 0, okAt: Date.now() - 5000 };
+    await app.renderCycle({ [endCode]: [run(seenAt, seenAt, 'V2')] }, app.state.refreshControl.requestSeq);
+    return app.state.lastEnrichedBuses.find(b => b.vehicle === 'V2');
+  };
+  assert(await arrive());
+  await render();
+  let resting = app.state.lastEnrichedBuses.find(b => b.vehicle === 'V2');
+  assert(resting.carried && !resting.layover, 'capolinea senza risposta nuova: non è un arrivo');
+  app.state.stopCache.entries[endCode].okAt = Date.now();
+  await render();
+  resting = app.state.lastEnrichedBuses.find(b => b.vehicle === 'V2');
+  assert(resting.layover && !resting.layover.nextAt && resting.targetStop === null);
+  const startCode = resting.layover.startStops[0];
+  const nextTrip = Object.entries(data.trips).find(([key, entry]) => key.startsWith(`${fixture.lineCode}|`)
+    && String(data.stopPatterns[entry[1]][0]) === startCode);
+  const inTenMinutes = Math.floor(Date.now() / 60000) * 60000 + 600000;
+  const [, nextDir, nextRace] = nextTrip[0].split('|');
+  app.state.stopCache.entries[startCode] = { okAt: Date.now(), expiresAt: 0, data: [{
+    LineCode: fixture.lineCode, Direction: nextDir, Race: nextRace, IsStarted: false,
+    Time: new Date(inTenMinutes).toISOString(), Destination: 'ALTROVE' }] };
+  await render();
+  resting = app.state.lastEnrichedBuses.find(b => b.vehicle === 'V2');
+  assert.equal(resting.layover.nextAt, inTenMinutes);
+  assert(/riparte probabilmente alle \d\d:\d\d per ALTROVE/.test(app.getLayoverText(resting)));
+  assert.equal(app.getLineStrips(fixture.lineCode).strips.flatMap(s => s.resting).length, 1);
+  resting.layover.at = Date.now() - CONFIG.LAYOVER.MAX_MS - 1;
+  await render();
+  assert(!app.state.lastEnrichedBuses.some(b => b.vehicle === 'V2'), 'la sosta scade');
+
+  // --- vista linea: vetture al loro posto e minuti fra l'una e l'altra
+  const place = (busIndex, vehicle) => ({ ...run(seenAt, busIndex, vehicle) });
+  app._tripPos.clear();
+  app.state.stopCache.entries[endCode] = { data: [], expiresAt: 0, okAt: Date.now() };
+  await app.renderCycle({ [endCode]: [place(4, 'DIETRO'), place(12, 'DAVANTI')] }, app.state.refreshControl.requestSeq);
+  const strip = app.getLineStrips(fixture.lineCode).strips.find(s => s.dir === fixture.direction);
+  assert.deepEqual(strip.buses.map(x => x.bus.vehicle), ['DIETRO', 'DAVANTI']);
+  assert(Math.abs(strip.buses[0].gap - (times[12] - times[4])) <= 1);
+  assert(app.buildLineViewHtml(fixture.lineCode).includes('min dal bus davanti'));
+
+  // --- a bordo: avviso quando ne mancano due, alla prossima, e fine
+  const toasts = [];
+  app.showToast = message => toasts.push(message);
+  const ride = index => app.renderCycle({ [endCode]: [place(index, 'DIETRO')] }, app.state.refreshControl.requestSeq);
+  app.startOnboard(app.state.lastEnrichedBuses.find(b => b.vehicle === 'DIETRO'), String(fixture.pattern[10]));
+  assert.equal(toasts.length, 0);
+  assert.equal(app.getFastBus().vehicle, 'DIETRO', 'a bordo la vettura usa Runs anche se non è selezionata');
+  for (const index of [7, 9, 9, 10, 11, 12]) {
+    app.state.anim.byKey = {}; // la posizione animata insegue: qui conta il fix
+    await ride(index);
+  }
+  assert.equal(toasts.length, 3, toasts.join(' / '));
+  assert(/^Preparati/.test(toasts[0]) && /^Scendi alla prossima/.test(toasts[1]) && /^Fermata raggiunta/.test(toasts[2]));
+  assert.equal(app._onboard, null);
 
   console.log(JSON.stringify({ fullCount, targetedCount, target, trip: fixture.key }));
 })().catch(error => { console.error(error); process.exitCode = 1; });

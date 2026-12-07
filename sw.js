@@ -1,5 +1,5 @@
 // Incrementa questo valore ad ogni deploy per invalidare la cache degli utenti
-const CACHE_NAME = 'bus-mago-cache-v24';
+const CACHE_NAME = 'bus-mago-cache-v25';
 
 // Immagini e font: cache-first (cambiano raramente, utili offline)
 const STATIC_IMAGES = [
@@ -44,14 +44,19 @@ self.addEventListener('install', (event) => {
 });
 
 self.addEventListener('activate', (event) => {
-  event.waitUntil(
-    caches.keys()
-      .then((keys) => Promise.all(
-        keys.filter((key) => key !== CACHE_NAME).map((key) => caches.delete(key))
-      ))
-      // Prende controllo di tutte le tab aperte immediatamente
-      .then(() => self.clients.claim())
-  );
+  event.waitUntil((async () => {
+    const old = (await caches.keys()).filter((key) => key !== CACHE_NAME);
+    await Promise.all(old.map((key) => caches.delete(key)));
+    // Prende controllo di tutte le tab aperte immediatamente
+    await self.clients.claim();
+    // Aggiornamento (non prima installazione): le pagine aperte sono partite
+    // con i file vecchi, si ricaricano subito invece che all'avvio successivo.
+    // Niente await su navigate: aspetterebbe la fine di questa attivazione.
+    if (old.some((key) => key.startsWith('bus-mago-cache-'))) {
+      const pages = await self.clients.matchAll({ type: 'window' });
+      pages.forEach((page) => page.navigate(page.url).catch(() => {}));
+    }
+  })());
 });
 
 // Salva in cache una risposta valida (clonata). Ritorna la promise della

@@ -121,6 +121,14 @@
         <span class="welcome-step-text">Tocca un <strong>bus</strong> per seguirlo: destinazione, prossime partenze, velocità e distanza da te. Praticamente un pedinamento, ma legale</span>
       </div>
       <div class="welcome-step">
+        <span class="welcome-step-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M6 17V10a6 6 0 0 1 12 0v7M3.5 17h17M10.5 20.5h3"/></svg></span>
+        <span class="welcome-step-text">Sei salito? Nel pannello del bus tocca <strong>Sono a bordo</strong> e scegli dove scendi: il Mago ti scuote poco prima, purché l'app resti aperta. Con gli occhi chiusi non funziona nemmeno a lui</span>
+      </div>
+      <div class="welcome-step">
+        <span class="welcome-step-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="M7 4v16M17 4v16M4.5 8h5M4.5 15h5M14.5 11h5"/></svg></span>
+        <span class="welcome-step-text">Con <strong>Vista linea</strong> vedi tutti i bus di una linea, nelle due direzioni, e quanti minuti li separano. Così scopri che viaggiano in branco</span>
+      </div>
+      <div class="welcome-step">
         <span class="welcome-step-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><rect x="6" y="2.5" width="12" height="9" rx="1"/><path d="M12 11.5V22M8.5 22h7M9.5 7h5"/></svg></span>
         <span class="welcome-step-text">Tocca una <strong>fermata</strong> sulla mappa (compaiono zoomando) per gli arrivi in tempo reale. Tocca una corsa in arrivo e il Mago aggancia la vettura per te</span>
       </div>
@@ -142,6 +150,16 @@
       </div>
     </div>
     <button id="welcome-close" class="welcome-close-btn" type="button">Inizia la magia</button>
+  </div>
+</div>
+
+<div id="sheet-overlay" class="welcome-overlay" style="display:none;">
+  <div class="welcome-modal sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
+    <div class="sheet-header">
+      <h1 class="welcome-title" id="sheet-title"></h1>
+      <button id="sheet-close" class="vehicle-deselect-btn" type="button" aria-label="Chiudi"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="square" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+    </div>
+    <div id="sheet-body"></div>
   </div>
 </div>
 

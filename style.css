@@ -189,6 +189,8 @@ input:focus-visible,
 .info-age-badge,
 .departure-time-primary,
 .info-stat-pill,
+.onboard-line,
+.strip-bus-flap,
 .welcome-step-icon,
 .stop-panel-icon,
 .legend-skin-opt.is-active,
@@ -1614,6 +1616,119 @@ button.departures-line:hover { background: var(--surface-hover); }
 }
 .welcome-close-btn:hover  { filter: brightness(1.05); }
 .welcome-close-btn:active { transform: scale(0.98); }
+
+/* Finestra a elenco: scelta della fermata di discesa e vista linea */
+.sheet { gap: 12px; padding-top: 18px; }
+.sheet--wide { max-width: 680px; }
+.sheet-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.sheet-header .vehicle-deselect-btn { width: 44px; height: 44px; }
+.sheet-note { margin: 0 0 12px; font-size: 14px; line-height: 1.45; color: var(--text-secondary); }
+.sheet .vehicle-stop-row { min-height: 44px; }
+
+.strips { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.strip-others { margin-top: 16px; }
+.strip-title {
+  margin: 0 0 6px;
+  font-family: var(--font-flap);
+  font-size: 17px; font-weight: 700; line-height: 1.15;
+  letter-spacing: 0.02em; text-transform: uppercase;
+}
+.strip-title span { color: var(--text-muted); }
+.strip-list { list-style: none; margin: 0; padding: 0; }
+.strip .strip-list { margin-left: 4px; padding-left: 10px; border-left: 3px solid var(--line-color); }
+.strip-stop,
+.strip-bus {
+  width: 100%;
+  border: 0; border-radius: var(--r-flap);
+  background: transparent; color: var(--text-primary);
+  font: inherit; text-align: left; cursor: pointer;
+}
+.strip-stop {
+  position: relative;
+  min-height: 34px; padding: 5px 4px;
+  font-size: 12.5px; line-height: 1.25;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+.strip-stop::before {
+  content: "";
+  position: absolute; left: -16px; top: 50%;
+  width: 9px; height: 9px; margin-top: -4.5px;
+  border-radius: 1px;
+  background: var(--surface);
+  border: 2px solid var(--line-color);
+  box-sizing: border-box;
+}
+.strip-bus {
+  display: flex; align-items: center; gap: 8px;
+  min-height: 44px; padding: 4px;
+  background: var(--surface-inactive);
+}
+.strip-bus-flap {
+  flex: 0 0 auto;
+  min-width: 34px; padding: 6px 4px;
+  border-radius: var(--r-flap);
+  background-color: var(--line-color); color: #fff;
+  font-family: var(--font-flap); font-size: 18px; font-weight: 700; line-height: 1;
+  text-align: center;
+}
+.strip-bus-text {
+  display: flex; flex-direction: column; min-width: 0;
+  font-size: 12.5px; line-height: 1.25;
+  font-variant-numeric: tabular-nums;
+}
+.strip-bus-delay { font-weight: 600; }
+@media (hover: hover) and (pointer: fine) {
+  .strip-stop:hover, .strip-bus:hover { background: var(--surface-hover); color: var(--text-primary); }
+}
+
+/* Tasti sotto i dati della vettura e della linea */
+.info-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.info-action {
+  flex: 1 1 auto;
+  display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+  min-height: 44px; padding: 0 12px;
+  border: 1px solid var(--border); border-radius: var(--r-flap);
+  background: transparent; color: var(--text-primary);
+  font-family: var(--font-flap); font-size: 15px; font-weight: 700;
+  letter-spacing: 0.04em; text-transform: uppercase; white-space: nowrap;
+  cursor: pointer;
+}
+.info-action:hover { background: var(--surface-hover); }
+.info-layover { margin-top: 10px; font-size: 14px; line-height: 1.4; color: var(--text-secondary); }
+.info-layover strong { display: block; font-weight: 600; color: var(--text-primary); }
+
+/* Barra "a bordo": in basso, fra le due colonne di tasti */
+.onboard-bar {
+  position: fixed;
+  left: 50%; transform: translateX(-50%);
+  bottom: calc(20px + env(safe-area-inset-bottom, 0px));
+  z-index: var(--z-map-controls);
+  width: min(400px, calc(100vw - 140px));
+  display: flex; align-items: stretch;
+  background: var(--surface); color: var(--text-primary);
+  border: 1px solid var(--border); border-radius: var(--r-casing);
+  box-shadow: var(--casing-shadow);
+}
+.onboard-bar[hidden] { display: none; }
+.onboard-main, .onboard-end { border: 0; background: transparent; color: inherit; font: inherit; cursor: pointer; }
+.onboard-main { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; padding: 8px; text-align: left; }
+.onboard-end { flex: 0 0 44px; min-height: 44px; padding: 0; display: flex; align-items: center; justify-content: center; }
+.onboard-line {
+  flex: 0 0 auto; min-width: 36px; padding: 8px 4px;
+  border-radius: var(--r-flap);
+  background-color: var(--line-color); color: #fff;
+  font-family: var(--font-flap); font-size: 20px; font-weight: 700; line-height: 1; text-align: center;
+}
+.onboard-text { min-width: 0; display: flex; flex-direction: column; }
+.onboard-status {
+  font-family: var(--font-flap); font-size: 17px; font-weight: 700; line-height: 1.15;
+  letter-spacing: 0.02em; text-transform: uppercase; font-variant-numeric: tabular-nums;
+}
+.onboard-stop { font-size: 12.5px; line-height: 1.3; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+/* Mancano una o due fermate: il segnale si accende */
+.onboard-bar.is-near { background: var(--signal); color: var(--on-signal); border-color: var(--signal); }
+.has-onboard .toast-notification { bottom: calc(110px + env(safe-area-inset-bottom, 0px)); }
 
 /* Il titolo basta: niente tessera-icona impilata sopra */
 .install-modal-badge { display: none; }
