@@ -21,7 +21,7 @@ const CONFIG = {
     FOLLOWING_MS: 2500,       // vettura seguita (endpoint Runs), ciclo a parte
     PROBE_TIMEOUT_MS: 8000,
     BATCH_SETTLE_MS: 800,     // attesa perché il blocco nuovo arrivi ovunque
-    FULL_MAX_MS: 30000,       // giro completo comunque, anche senza cambi
+    FULL_MAX_MS: 22000,       // un blocco GPS: giro completo anche con la spia ferma
     MAX_CONTINUATIONS: 3,     // giri tagliati dal timeout: riprese immediate
     NORMAL_MS: 4000,      // panoramica (caso tipico, sessione lunga): conservativo
     MANY_LINES_MS: 7000,  // molte linee: ancora più diluito
@@ -3884,10 +3884,9 @@ class BusMagoApp {
   }
 
   matchRun(runs, bus, minute) {
-    const line = value => String(value || '').replace('/', '').trim().toUpperCase();
     const dist = r => this.haversineMeters(bus.coords[0], bus.coords[1], r.Latitude, r.Longitude);
     return (Array.isArray(runs) ? runs : [])
-      .filter(r => r.IsStarted && r.Latitude && line(r.Line) === line(bus.lineToken) && r.Direction === bus.direction
+      .filter(r => r.IsStarted && r.Latitude && r.Line === bus.lineToken && r.Direction === bus.direction
         && Math.abs(this.minuteDiff(this.parseScheduledMinute(r.Time), minute)) <= 1 && dist(r) <= CONFIG.RUNS.MAX_JUMP_M)
       .sort((a, b) => dist(a) - dist(b))[0] || null;
   }
