@@ -66,6 +66,8 @@ const CONFIG = vm.runInContext('CONFIG', context);
 const configs = context.window.linesConfig;
 
 app.state.map = { removeLayer() {}, hasLayer() { return true; }, getZoom() { return 14; }, panTo() {} };
+const everywhere = () => ({ pad() { return this; }, contains: () => true });
+app.state.map.getBounds = everywhere;
 app.infoDiv = el();
 app.legendDiv = el();
 app.initConnectionBanner();
@@ -201,7 +203,21 @@ const resetCycleState = () => {
   const late = await app.renderCycle(stopResponses, app.state.refreshControl.requestSeq);
   assert.deepEqual(late.find(b => b.vehicle === 'V1').coords, fastCoords);
   app.state.selectedVehicleKey = null;
-  app._fastFix = null;
+  // Oltre HOLD_MS resta solo se mrcruns è ancora indietro sul percorso
+  const heldFix = app._fastFixes.get('V1');
+  heldFix.at = Date.now() - CONFIG.RUNS.HOLD_MS - 1;
+  const fromTpl = index => ({ ...followed, coords: [at(index).lat, at(index).lng] });
+  assert.deepEqual(app.holdFastFix(fromTpl(8)).coords, fastCoords);
+  assert.deepEqual(app.holdFastFix(fromTpl(10)).coords, fromTpl(10).coords);
+  app._fastFixes.clear();
+
+  // --- Runs per le vetture inquadrate: ognuna a turno, non a ogni giro
+  assert.equal(app.pickFleetQuery().bus.vehicle, 'V1');
+  assert.equal(app.pickFleetQuery(), null);
+  app._runsAskedAt.clear();
+  app.state.map.getBounds = () => ({ pad() { return this; }, contains: () => false });
+  assert.equal(app.pickFleetQuery(), null, 'fuori dalla mappa non si chiede');
+  app.state.map.getBounds = everywhere;
   delete app.getRunsQuery;
   runsResponses = {};
 
@@ -216,7 +232,41 @@ const resetCycleState = () => {
   app.state.anim.byKey.VEL.lastFixAt -= 10000;
   app.feedAnimatorFix(onTrack(450, CONFIG.RUNS.FIX_EVERY_S), 'VEL', true);
   assert(Math.abs(app.state.anim.byKey.VEL.speed - 5) < 1);
+  // ...e un percorso sostituito sotto la vettura non la sposta
+  const before = app.getAnimatedCoords('VEL');
+  const speedBefore = app.state.anim.byKey.VEL.speed;
+  const cut = lineGeom.pts.slice(Math.max(1, app.projectToTrack(lineGeom, ...before).segIdx - 2));
+  const shorter = app._geomFromPts(cut);
+  app.getAnimTrack = () => ({ geom: shorter, stopS: [] });
+  app.feedAnimatorFix(onTrack(450, CONFIG.RUNS.FIX_EVERY_S), 'VEL', false);
+  delete app.getAnimTrack;
+  assert(app.haversineMeters(...before, ...app.getAnimatedCoords('VEL')) < 2);
+  assert.equal(app.state.anim.byKey.VEL.speed, speedBefore);
   delete app.state.anim.byKey.VEL;
+
+  // --- animazione: mai indietro, niente strappi, sosta alla fermata, poi ferma
+  const straight = app._geomFromPts([{ lat: 45.6, lng: 13.8 }, { lat: 45.62, lng: 13.8 }]);
+  const anim = { geom: straight, stopS: [150], s: 0, segIdx: 0, v: 0, speed: 6, heading: 0, fixEvery: 10, lastFixS: 60, lastFixAt: Date.now() };
+  assert(app.predictTrackS(anim, 5) > 80);
+  assert.equal(app.predictTrackS(anim, 18 + 8), 150, 'durante la sosta resta alla fermata');
+  assert.equal(app.predictTrackS({ ...anim, speed: null }, 10), 60, 'senza velocità nota non si prevede');
+  app.state.anim.byKey = { A: anim };
+  let clock = Date.now();
+  context.__D = vm.runInContext('Date', context);
+  const realNow = context.__D.now;
+  context.__D.now = () => clock;
+  app.state.anim.lastStepTs = 1;
+  let lastS = 0, lastV = 0;
+  for (let i = 1; i <= 60 * 40; i++) {
+    clock += 1000 / 60;
+    app._busAnimStep(1 + i * 1000 / 60);
+    assert(anim.s >= lastS, 'la vettura non va mai indietro');
+    assert(anim.v - lastV <= CONFIG.ANIM.ACCEL_MPS2 / 60 + 1e-6 && lastV - anim.v <= CONFIG.ANIM.BRAKE_MPS2 / 60 + 1e-6);
+    lastS = anim.s; lastV = anim.v;
+  }
+  context.__D.now = realNow;
+  assert(anim.s >= 60 && anim.s <= 150 && anim.v < 0.1, `ferma entro la previsione: ${anim.s}`);
+  app.state.anim.byKey = {};
 
   // --- andata e ritorno sulla stessa strada: la proiezione resta sul suo ramo
   const road = [];
@@ -366,6 +416,22 @@ const resetCycleState = () => {
   assert.equal(toasts.length, 3, toasts.join(' / '));
   assert(/^Preparati/.test(toasts[0]) && /^Scendi alla prossima/.test(toasts[1]) && /^Fermata raggiunta/.test(toasts[2]));
   assert.equal(app._onboard, null);
+
+  // --- direzione scelta: resta visibile anche quando nessuna vettura la percorre
+  const dirs = app.state.directions;
+  const code = fixture.lineCode;
+  dirs.knownByLine = { [code]: { ALTRA: 'ALTRA', TERZA: 'TERZA' } };
+  dirs.filterByLine[code] = vm.runInContext("new Set(['SCELTA'])", context);
+  dirs.overrideModeByLine[code] = 'set';
+  assert(app.isDirectionAllowed(code, 'SCELTA') && !app.isDirectionAllowed(code, 'ALTRA'));
+  // spegnere la linea azzera la scelta, il filtro "Preferiti" no
+  app.state.lineVisibility[code] = false;
+  app.state.favorites.snapshot = { [code]: true };
+  app.saveActiveLines();
+  assert.equal(dirs.overrideModeByLine[code], 'set');
+  app.state.favorites.snapshot = null;
+  app.saveActiveLines();
+  assert(!dirs.overrideModeByLine[code] && !dirs.filterByLine[code]);
 
   console.log(JSON.stringify({ fullCount, targetedCount, target, trip: fixture.key }));
 })().catch(error => { console.error(error); process.exitCode = 1; });

@@ -56,7 +56,11 @@ const CONFIG = {
     // dove sarebbe già dovuta passare (vedi getRunsQuery).
     FIX_EVERY_S: 10,
     MAX_JUMP_M: 600,
-    HOLD_MS: 20000            // per quanto un fix Runs prevale su mrcruns
+    HOLD_MS: 20000,           // per quanto un fix Runs prevale su mrcruns
+    HOLD_BEHIND_MS: 60000,    // ... se mrcruns è ancora più indietro sul percorso
+    FLEET_TICK_MS: 500,
+    FLEET_EVERY_MS: 6000,     // ogni vettura inquadrata, al massimo così spesso
+    FLEET_PARALLEL: 2
   },
   LAYOVER: {
     NEAR_END_M: 400,          // sparita entro questa distanza dalla fine = arrivata
@@ -98,19 +102,31 @@ const CONFIG = {
     SAFETY_MARGIN: 0.8
   },
   ANIM: {
-    // Dead reckoning: fra un fix GPS reale e l'altro (~20s) i bus avanzano
-    // lungo la polyline del tracciato alla velocità stimata dagli ultimi fix,
-    // poi si ricongiungono in morbidezza al dato nuovo. Zero richieste in più.
-    STEP_MS: 120,            // cadenza dei passi (~8 fps: sotto, liscia il CSS)
-    EXPECTED_FIX_S: 20,      // cadenza reale del GPS TPL FVG
+    // Fra un fix GPS e l'altro la vettura prosegue lungo il percorso della sua
+    // corsa, fermandosi alle fermate. Valori tarati su 12 minuti di posizioni
+    // vere (20 vetture) e verificati su una registrazione separata.
+    CRUISE_MPS: 5,           // andatura tipica fra due fermate, soste escluse
+    DWELL_S: 12,             // sosta prevista a ogni fermata
+    AT_STOP_M: 15,           // entro questa distanza il fix è "in fermata"
+    LEAD_S: 9,               // mrcruns mostra dov'era la vettura ~9 s prima di Runs
+    HORIZON_S: 28,           // oltre questa età del fix non si avanza più
+    RUNS_HORIZON_S: 12,
+    CATCH_UP_S: 2.5,         // tempo per recuperare lo scarto dalla previsione
+    ACCEL_MPS2: 2,
+    BRAKE_MPS2: 3,
+    CATCH_UP_MPS: 22,        // velocità massima del marker mentre recupera
     MAX_SPEED_MPS: 17,       // ~60 km/h: clamp superiore plausibile in città
+    MIN_DT_S: 15,            // due fix visti più vicini: ritardo del dato, non velocità
+    RUNS_MIN_DT_S: 7,
     MIN_SPEED_MPS: 0.5,      // sotto: bus considerato fermo
-    EXTRAP_FRACTION: 0.92,   // avanza max 92% della distanza inter-fix attesa
-    MAX_EXTRAP_M: 260,       // tetto assoluto oltre l'ultimo fix reale
     OFF_ROUTE_M: 35,         // proiezione più lontana = fuori percorso (deviazione)
-    REJOIN_S: 3,             // il gap col fix nuovo si chiude in ~3s
     SNAP_M: 300,             // gap enorme = corsa/anello nuovo: snap secco
-    STOPPED_AFTER_MS: 45000  // nessun fix mosso da 45s (≥2 fix GPS) → velocità 0
+    GAP_MS: 30000,           // senza dati più a lungo (app in background): snap secco
+    STOPPED_AFTER_MS: 45000, // nessun fix mosso → velocità 0
+    RUNS_STOPPED_AFTER_MS: 25000,
+    TURN_S: 0.4,             // tempo di risposta della rotazione
+    CAMERA_S: 0.35,          // tempo di risposta della mappa che segue
+    MIN_DRAW_PX: 0.1         // spostamenti più piccoli non si ridisegnano
   },
   UI: {
     TOAST_DURATION_MS: 3000,
@@ -352,7 +368,7 @@ class BusMagoApp {
       wakeLock: null,
       justResumedFromBackground: false, // Flag to force fresh data on first refresh after resume
       // Dead reckoning: stato dell'animatore che fa avanzare i bus lungo il
-      // tracciato fra un fix GPS reale e l'altro (~20s). byKey: vedi feedAnimatorFix.
+      // percorso fra un fix GPS reale e l'altro. byKey: vedi feedAnimatorFix.
       anim: { rafId: null, lastStepTs: 0, byKey: {} }
     };
 
@@ -380,7 +396,12 @@ class BusMagoApp {
     this._sweepAt = 0;
     this._continuations = 0;
     this._fullPending = false;        // giro completo già richiesto
-    this._fastFix = null;             // ultimo fix Runs { vehicle, race, coords, at }
+    this._fastFixes = new Map();      // vettura -> ultimo fix Runs { race, coords, at }
+    this._runsAskedAt = new Map();    // vettura -> ultima richiesta Runs
+    this._fleetActive = 0;
+    this._fleetReady = false;         // true dopo un giro completo non tagliato
+    this._zoomAnimating = false;
+    this._moveEndAt = 0;
     this._tripPos = new Map();        // vettura -> { tripKey, s }
     this._onboard = null;             // viaggio in corso ("Sono a bordo")
     this._sheet = null;               // finestra aperta: { render, onPick, html }
@@ -643,6 +664,7 @@ class BusMagoApp {
     setTimeout(() => { this.ensureStopsIndex(); }, 2500);
 
     setInterval(() => this.fastTick(), CONFIG.REFRESH.FOLLOWING_MS);
+    setInterval(() => this.fleetTick(), CONFIG.RUNS.FLEET_TICK_MS);
 
     this.state.uiTimers.infoAgeInterval = setInterval(() => {
       if (this.state.selectedVehicleKey || this.state.stopPanel.code) this.updateInfoAgeBadge();
@@ -925,6 +947,8 @@ class BusMagoApp {
     const enableGlide = () => { requestAnimationFrame(() => mapEl.classList.remove('map-interacting')); };
     this.state.map.on('movestart zoomstart', disableGlide);
     this.state.map.on('moveend zoomend', enableGlide);
+    this.state.map.on('zoomanim', () => { this._zoomAnimating = true; });
+    this.state.map.on('zoomend', () => { this._zoomAnimating = false; });
   }
 
   loadTheme() {
@@ -995,13 +1019,17 @@ class BusMagoApp {
   // copre la parte superiore, quindi il bus va centrato nell'area libera sotto
   // di esso (spostamento verso il basso di metà altezza del pannello).
   followCenter(latlng) {
+    const d = this.getFollowOffset();
     const map = this.state.map;
-    const info = this.infoDiv;
-    if (!map || !info || window.innerWidth > 600 || info.style.display === 'none') return latlng;
-    const d = Math.round(info.getBoundingClientRect().bottom / 2);
-    if (!(d > 0)) return latlng;
+    if (!d) return latlng;
     const z = map.getZoom();
     return map.unproject(map.project(latlng, z).subtract([0, d]), z);
+  }
+
+  getFollowOffset() {
+    const info = this.infoDiv;
+    if (!this.state.map || !info || window.innerWidth > 600 || info.style.display === 'none') return 0;
+    return Math.max(0, Math.round(info.getBoundingClientRect().bottom / 2));
   }
 
   // Valore CORRENTE di una variabile CSS del tema: serve dove i colori non
@@ -1138,6 +1166,16 @@ class BusMagoApp {
   }
 
   saveActiveLines() {
+    // Una linea spenta riparte da zero quando si riaccende. Non quelle solo
+    // nascoste dal filtro "Preferiti", che torneranno com'erano.
+    const directions = this.state.directions;
+    const hidden = this.state.favorites.snapshot || {};
+    Object.keys(this.state.lineVisibility).forEach(k => {
+      if (this.state.lineVisibility[k] === true || hidden[k] === true) return;
+      delete directions.waitStartedAtByLine[k];
+      delete directions.filterByLine[k];
+      delete directions.overrideModeByLine[k];
+    });
     try {
       const active = Object.keys(this.state.lineVisibility).filter(k => this.state.lineVisibility[k] === true);
       localStorage.setItem(this.state.persisted.activeLinesKey, JSON.stringify(active));
@@ -2909,15 +2947,6 @@ class BusMagoApp {
     const baseSet = mode === 'set' ? filterByLine[lineCode] : defaultByLine[lineCode];
     if (!(baseSet instanceof Set) || baseSet.size === 0) return true;
 
-    const known = directions.knownByLine && typeof directions.knownByLine === 'object' ? directions.knownByLine[lineCode] : null;
-    const knownKeys = known && typeof known === 'object' ? Object.keys(known) : [];
-    if (knownKeys.length > 0) {
-      const knownSet = new Set(knownKeys);
-      let anyPresent = false;
-      baseSet.forEach(k => { if (knownSet.has(k)) anyPresent = true; });
-      if (!anyPresent) return false;
-    }
-
     const destKey = normalizeKey(destination);
     return baseSet.has(destKey);
   }
@@ -3026,11 +3055,12 @@ class BusMagoApp {
     if (cur && cur.lineCode && this.state.lineVisibility[cur.lineCode] !== true) {
       if (this.activateLine(cur.lineCode)) this.scheduleNextRefresh(0);
     }
+    this.updateInfoFromBus(cur);
+    // Dopo il pannello (la sua altezza sposta il centro) e sul marker visibile.
     if (cur && cur.coords) {
       this.state.lastFollowCoords = [cur.coords[0], cur.coords[1]];
-      this.state.map.panTo(this.followCenter(L.latLng(cur.coords)), { animate: true });
+      this.state.map.panTo(this.followCenter(L.latLng(this.getAnimatedCoords(key) || cur.coords)), { animate: true });
     }
-    this.updateInfoFromBus(cur);
     this.updateUrlHash();
     if (this.legendDiv.style.display === 'block') {
       this.hideLegend();
@@ -3265,6 +3295,8 @@ class BusMagoApp {
             if (presentSelected.size > 0) {
               if (presentSelected.size >= knownKeys.length) effectiveSelectedSet = null;
               else effectiveSelectedSet = presentSelected;
+            } else {
+              effectiveSelectedSet = baseSet; // direzione scelta, ora senza vetture
             }
           }
 
@@ -3624,9 +3656,6 @@ class BusMagoApp {
           }
           if (allSelectedNext) {
             if (!this.state.directions.waitStartedAtByLine[k]) this.state.directions.waitStartedAtByLine[k] = now;
-          } else {
-            delete this.state.directions.waitStartedAtByLine[k];
-            delete this.state.directions.filterByLine[k];
           }
           btn.setAttribute('aria-pressed', allSelectedNext ? 'true' : 'false');
           const tile = btn.closest('.legend-line-tile');
@@ -3668,9 +3697,6 @@ class BusMagoApp {
           if (next) {
             if (!this.state.directions.waitStartedAtByLine[k]) this.state.directions.waitStartedAtByLine[k] = Date.now();
           } else {
-            delete this.state.directions.waitStartedAtByLine[k];
-            delete this.state.directions.filterByLine[k];
-            if (this.state.directions.overrideModeByLine) delete this.state.directions.overrideModeByLine[k];
             if (this.state.directions.expandedLineCode === k) this.state.directions.expandedLineCode = null;
           }
 
@@ -3755,6 +3781,8 @@ class BusMagoApp {
         if (!lineCode || !dest) return;
         if (dest === '__ALL__') this.clearDirectionFilter(lineCode);
         else this.toggleDirectionFilter(lineCode, dest);
+        // Il tracciato della direzione riaccesa compare subito, non al prossimo giro.
+        this.processTracks(this.state.lastStopDataMap || {});
         this.updateBusMarkers(this.state.lastEnrichedBuses);
         this.updateTrackStyles();
         this.renderLegend();
@@ -3906,7 +3934,48 @@ class BusMagoApp {
   async refreshFastVehicle(signal) {
     const bus = this.getFastBus();
     const query = bus ? this.getRunsQuery(bus) : null;
-    if (!query) return;
+    if (query) await this.fetchRunsFix(bus, query, signal);
+  }
+
+  // Le altre vetture visibili sulla mappa, a turno da quella chiesta da più
+  // tempo. Usano la coda di mrcruns, passando davanti al giro completo: la
+  // connessione riservata resta alla vettura seguita. Non prima che un giro sia
+  // arrivato in fondo (avvio, refresh manuale), né se l'API è in difficoltà.
+  async fleetTick() {
+    if (document.hidden || this._fleetActive >= CONFIG.RUNS.FLEET_PARALLEL || !this._fleetReady || this.state.connection.consecutiveErrors) return;
+    const next = this.pickFleetQuery();
+    if (!next) return;
+    this._fleetActive++;
+    const controller = new AbortController();
+    let deadline = null;
+    await this._withConnection(true, () => {
+      deadline = setTimeout(() => controller.abort(), CONFIG.REFRESH.PROBE_TIMEOUT_MS);
+      return this.fetchRunsFix(next.bus, next.query, controller.signal);
+    });
+    clearTimeout(deadline);
+    this._fleetActive--;
+  }
+
+  pickFleetQuery() {
+    const map = this.state.map;
+    if (!map) return null;
+    const now = Date.now();
+    const askedAt = b => this._runsAskedAt.get(b.vehicle) || 0;
+    const followed = this.getFastBus();
+    const bounds = map.getBounds().pad(0.1);
+    const waiting = (this.state.lastEnrichedBuses || [])
+      .filter(b => b.vehicle && b !== followed && !b.provisional && !b.layover && this.state.busMarkers[b.key]
+        && now - askedAt(b) >= CONFIG.RUNS.FLEET_EVERY_MS && bounds.contains(b.coords))
+      .sort((a, b) => askedAt(a) - askedAt(b));
+    for (const bus of waiting) {
+      this._runsAskedAt.set(bus.vehicle, now);
+      const query = this.getRunsQuery(bus);
+      if (query) return { bus, query };
+    }
+    return null;
+  }
+
+  async fetchRunsFix(bus, query, signal) {
     try {
       await this._rateSlot();
       const response = await fetch(`https://realtime.tplfvg.it/API/v1.0/polemonitor/Runs?StopCode=${encodeURIComponent(query.code)}&_=${Date.now()}`, { signal });
@@ -3927,25 +3996,28 @@ class BusMagoApp {
     // Stesso punto a meno dell'arrotondamento diverso fra i due endpoint.
     if (this.haversineMeters(coords[0], coords[1], bus.coords[0], bus.coords[1]) < 3) coords = bus.coords;
     const now = Date.now();
-    const continuing = this._fastFix && this._fastFix.vehicle === bus.vehicle && this._fastFix.race === bus.race
-      && now - this._fastFix.at < CONFIG.RUNS.HOLD_MS;
+    const last = this._fastFixes.get(bus.vehicle);
+    const continuing = last && last.race === bus.race && now - last.at < CONFIG.RUNS.HOLD_MS;
     // Al primo aggancio Runs può essere ancora indietro: si aspetta che superi
     // la posizione già mostrata invece di far arretrare la vettura.
     const rec = this.state.anim.byKey[key];
-    const geom = rec && !continuing ? this.getTrackGeometry(rec.trackKey) : null;
-    if (geom) {
-      const p = this.projectNear(geom, coords[0], coords[1], rec.lastFixS, CONFIG.RUNS.MAX_JUMP_M, CONFIG.ANIM.OFF_ROUTE_M);
+    if (rec && !continuing) {
+      const p = this.projectNear(rec.geom, coords[0], coords[1], rec.lastFixS, CONFIG.RUNS.MAX_JUMP_M, CONFIG.ANIM.OFF_ROUTE_M);
       if (p.distM <= CONFIG.ANIM.OFF_ROUTE_M && p.s < rec.lastFixS - 5) return;
     }
-    this._fastFix = { vehicle: bus.vehicle, race: bus.race, coords, at: now };
+    this._fastFixes.set(bus.vehicle, { race: bus.race, coords, at: now });
     this._tplSeenAt[bus.vehicle] = now;
     // Solo la posizione: minuti e ritardo restano quelli di mrcruns, con il
     // loro seenAt.
     const updated = this.enrichBus({ ...bus, coords, carried: false, fixAt: now, fixEvery: CONFIG.RUNS.FIX_EVERY_S });
-    this.updateBusMarkers(buses.map((b, i) => (i === index ? updated : b)));
+    const next = buses.map((b, i) => (i === index ? updated : b));
+    const isSelected = this.state.selectedVehicleKey === key;
+    // Le vetture animate le disegna l'animatore: niente ridisegno generale.
+    if (isSelected || !this.state.anim.byKey[key]) this.updateBusMarkers(next);
+    else this.state.lastEnrichedBuses = next;
     this.syncBusAnimator();
-    if (this.state.selectedVehicleKey === key) this.noteSelectedUpdate(updated);
-    this.updateOnboard();
+    if (isSelected) this.noteSelectedUpdate(updated);
+    if (this._onboard && this._onboard.vehicle === key) this.updateOnboard();
     this.renderSheet();
   }
 
@@ -3995,6 +4067,7 @@ class BusMagoApp {
     this.stopBusAnimator();
     this._trackGeom.clear();
     this.state.lastEnrichedBuses = [];
+    this._fleetReady = false;
     this.state.lastStopDataMap = null;
     this.state.stopCache = {
       entries: {},
@@ -4027,6 +4100,7 @@ class BusMagoApp {
   scheduleAfterSweep(completed, cutOff) {
     const resume = completed && cutOff && this._heartbeat && this._continuations < CONFIG.REFRESH.MAX_CONTINUATIONS;
     this._continuations = resume ? this._continuations + 1 : 0;
+    if (completed && !resume) this._fleetReady = true;
     if (this._fullPending) return;
     if (resume) this.scheduleNextRefresh(250);
     else if (completed && this._heartbeat && !this._recoverLines.size && !this._pendingDeepLink) this.scheduleProbe();
@@ -4398,9 +4472,15 @@ class BusMagoApp {
   // mrcruns ripete con qualche secondo di ritardo le posizioni già viste su
   // Runs: finché il fix Runs è recente la vettura seguita non torna indietro.
   holdFastFix(b) {
-    const fast = this._fastFix;
-    if (!fast || b.layover || b.provisional || b.vehicle !== fast.vehicle || b.race !== fast.race
-      || Date.now() - fast.at >= CONFIG.RUNS.HOLD_MS) return b;
+    const fast = this._fastFixes.get(b.vehicle);
+    if (!fast || b.layover || b.provisional || b.race !== fast.race) return b;
+    const age = Date.now() - fast.at;
+    if (age >= CONFIG.RUNS.HOLD_BEHIND_MS) { this._fastFixes.delete(b.vehicle); return b; }
+    if (age >= CONFIG.RUNS.HOLD_MS) {
+      const mine = this.getTripPosition(b, fast.coords);
+      const theirs = this.getTripPosition(b);
+      if (!mine || !theirs || theirs.s >= mine.s) return b;
+    }
     return { ...b, coords: fast.coords, fixAt: fast.at, fixEvery: CONFIG.RUNS.FIX_EVERY_S };
   }
 
@@ -4819,15 +4899,7 @@ class BusMagoApp {
                 L.DomEvent.preventDefault(oe);
                 L.DomEvent.stopPropagation(oe);
               }
-              this.state.selectedVehicleKey = "TRACK_" + trackKey;
-              if (this.state.departures) this.state.departures.collapsed = false;
-              // Destinazione letta dalle options (aggiornate a ogni update):
-              // la closure diventerebbe stantia se la variante cambia.
-              this.updateInfoFromTrack(lineConf, polyline.options.destination);
-              if (this.legendDiv.style.display === 'block') {
-                  this.hideLegend();
-              }
-              this.updateBusMarkers(this.state.lastEnrichedBuses);
+              this.selectTrack(trackKey, lineConf);
           });
       }
 
@@ -4853,14 +4925,7 @@ class BusMagoApp {
                     L.DomEvent.preventDefault(oe);
                     L.DomEvent.stopPropagation(oe);
                   }
-                  this.state.selectedVehicleKey = "TRACK_" + trackKey;
-                  if (this.state.departures) this.state.departures.collapsed = false;
-                  const layer = this.state.routeLayers[trackKey];
-                  this.updateInfoFromTrack(lineConf, layer ? layer.options.destination : destination);
-                  if (this.legendDiv.style.display === 'block') {
-                    this.hideLegend();
-                  }
-                  this.updateBusMarkers(this.state.lastEnrichedBuses);
+                  this.selectTrack(trackKey, lineConf);
                 });
               });
               this.state.routeEndpointMarkers[trackKey] = [startMarker, endMarker];
@@ -5021,6 +5086,7 @@ class BusMagoApp {
         }
 
         marker._dropRotCum = dropRot;
+        if (animCoords) this._placeMarker(marker, animCoords[0], animCoords[1]);
 
         // Follow logic: la mappa scorre INSIEME al bus seguito non appena si
         // muove, tenendolo centrato. Per non litigare con la gente che trascina
@@ -5029,7 +5095,7 @@ class BusMagoApp {
         // cui il bus è fermo non sposta la vista). La micro-soglia evita pan
         // inutili per oscillazioni GPS sotto il metro.
         // Per i bus ANIMATI il centraggio lo fa l'animatore a ogni passo
-        // (setView in _busAnimStep): questo panTo litigherebbe con lui.
+        // (_followStep): questo panTo litigherebbe con lui.
         if (!animCoords && isSelected && this.state.isFollowing && !this.state.selectedVehicleKey.startsWith("TRACK_")) {
             const map = this.state.map;
             const last = this.state.lastFollowCoords;
@@ -5049,8 +5115,11 @@ class BusMagoApp {
         if (!newKeys.has(key)) {
             this.state.map.removeLayer(this.state.busMarkers[key]);
             delete this.state.busMarkers[key];
-            delete this.state.anim.byKey[key]; // bus sparito: stop dead reckoning
         }
+    });
+    // Niente animazione per vetture sparite o di linee spente.
+    Object.keys(this.state.anim.byKey).forEach(key => {
+        if (!newKeys.has(key)) delete this.state.anim.byKey[key];
     });
     Object.keys(this.state.vehicleState).forEach(key => {
         if (!newKeys.has(key)) delete this.state.vehicleState[key];
@@ -5165,7 +5234,7 @@ class BusMagoApp {
     // Caricamenti indipendenti dal refresh realtime: una sola sequenza per
     // race e indice fermate condiviso. Al completamento ridisegnano il pannello.
     this.ensureVehicleTimetable(bus);
-    this.ensureStopsIndex().then(() => {
+    if (!this.stopsIndex.list.length) this.ensureStopsIndex().then(() => {
       if (this.state.selectedVehicleKey === bus.key) {
         this.state.lastInfoSignature = null;
         this.renderInfoPanel();
@@ -5221,6 +5290,21 @@ class BusMagoApp {
       destination: String(direction || '')
     };
     this.renderInfoPanel();
+  }
+
+  // Tocco su un tracciato o su un suo capolinea. La destinazione si legge dal
+  // layer: cambia quando cambia la variante mostrata.
+  selectTrack(trackKey, lineConf) {
+    this._returnToStopCode = null;
+    this.deselectStop(); // il pannello è unico
+    this.state.isFollowing = false;
+    this.releaseWakeLock();
+    this.state.selectedVehicleKey = `TRACK_${trackKey}`;
+    this.state.departures.collapsed = false;
+    this.updateInfoFromTrack(lineConf, this.state.routeLayers[trackKey].options.destination);
+    if (this.legendDiv.style.display === 'block') this.hideLegend();
+    this.updateUrlHash();
+    this.updateBusMarkers(this.state.lastEnrichedBuses);
   }
 
   selectInfoLine(lineCode) {
@@ -6373,13 +6457,23 @@ class BusMagoApp {
     return this.headingAlongTrack(geom, p.s, lat, lon, p.segIdx);
   }
 
-  // ===== Animatore dead-reckoning =====
-  // Fra un fix GPS reale e l'altro (~20s) ogni bus con tracciato avanza lungo
-  // la polyline alla velocità stimata dagli ultimi fix (EMA), con un tetto
-  // prudente (capS) ancorato all'ultimo fix reale; al fix nuovo il gap si
-  // chiude in ~REJOIN_S secondi, MAI in retromarcia. I bus senza tracciato,
-  // fuori rotta o con prefers-reduced-motion non hanno record e restano al
-  // comportamento classico (glide CSS in retta fra i fix).
+  // ===== Animatore =====
+  // Fra un fix GPS e l'altro ogni vettura avanza lungo il percorso verso la
+  // posizione prevista (predictTrackS), con accelerazione e frenata limitate e
+  // MAI in retromarcia. Le vetture senza percorso, fuori rotta o con
+  // prefers-reduced-motion non hanno record e restano al comportamento
+  // classico (glide CSS in retta fra i fix).
+
+  // Percorso su cui misurare la vettura: la shape della SUA corsa con le
+  // fermate, altrimenti il tracciato della linea (che può essere sostituito da
+  // quello di un'altra variante: vedi il cambio di geometria qui sotto).
+  getAnimTrack(bus) {
+    const match = this.getStaticTripMatch(bus);
+    const progress = match ? this.getTripProgress(match) : null;
+    if (progress) return progress;
+    const geom = this.getTrackGeometry(`${bus.lineCode}_${normalizeKey(bus.destination)}`);
+    return geom ? { geom, stopS: [] } : null;
+  }
 
   // Chiamata dall'enrichment per ogni bus a ogni ciclo. Ritorna l'heading da
   // mostrare (direzione del segmento corrente) o null se non animabile.
@@ -6387,79 +6481,103 @@ class BusMagoApp {
     if (this._reducedMotion) return null;
     const A = CONFIG.ANIM;
     const byKey = this.state.anim.byKey;
-    const trackKey = `${bus.lineCode}_${normalizeKey(bus.destination)}`;
-    const geom = this.getTrackGeometry(trackKey);
-    if (!geom) { delete byKey[key]; return null; }
+    const track = this.getAnimTrack(bus);
+    if (!track) { delete byKey[key]; return null; }
+    const geom = track.geom;
     const now = Date.now();
-    let rec = byKey[key];
-    const known = rec && rec.trackKey === trackKey ? rec : null;
+    const prev = byKey[key];
+    const known = prev && prev.geom === geom ? prev : null;
     const p = this.projectNear(geom, bus.coords[0], bus.coords[1], known ? known.lastFixS : null,
       known ? A.MAX_SPEED_MPS * (now - known.lastFixAt) / 1000 + 100 : 0, A.OFF_ROUTE_M);
     if (p.distM > A.OFF_ROUTE_M) { delete byKey[key]; return null; } // deviazione: fallback glide
 
     const reset = () => {
-      rec = {
-        trackKey, s: p.s, segIdx: p.segIdx,
-        lastFixS: p.s, lastFixAt: now, fixEvery: bus.fixEvery,
+      const heading = this.trackPointAt(geom, p.s, p.segIdx).heading;
+      byKey[key] = {
+        geom, stopS: track.stopS, s: p.s, segIdx: p.segIdx, v: 0,
+        lastFixS: p.s, lastFixAt: now, fedAt: now, fixEvery: bus.fixEvery,
         speed: null,   // ignota finché non osserviamo due fix mossi
-        capS: p.s,     // prima apparizione: mai estrapolare
-        heading: this.trackPointAt(geom, p.s, p.segIdx).heading
+        heading
       };
-      byKey[key] = rec;
+      return heading;
     };
+    if (!prev) return reset();
 
-    if (!rec || rec.trackKey !== trackKey) {
-      // Prima apparizione o cambio destinazione: piazzato, niente estrapolazione.
-      reset();
-      return rec.heading;
+    let rec = prev;
+    if (!known) {
+      // Percorso cambiato (corsa nuova, variante, pacchetto GTFS appena
+      // arrivato): i metri del vecchio non valgono sul nuovo, si riparte dal
+      // punto in cui la vettura è disegnata.
+      const shown = this.trackPointAt(prev.geom, prev.s, prev.segIdx);
+      const q = this.projectNear(geom, shown.lat, shown.lng, p.s - A.SNAP_M, 2 * A.SNAP_M, A.OFF_ROUTE_M);
+      if (q.distM > A.OFF_ROUTE_M || Math.abs(q.s - p.s) > A.SNAP_M) return reset();
+      rec = byKey[key] = { ...prev, geom, stopS: track.stopS, s: q.s, segIdx: q.segIdx, lastFixS: p.s };
     }
+    const silent = now - rec.fedAt > A.GAP_MS;
+    rec.fedAt = now;
 
     if (moved) {
       const ds = p.s - rec.lastFixS;
-      const dt = Math.min(60, Math.max(3, (now - rec.lastFixAt) / 1000));
-      if (ds < -30) {
-        // Arco all'indietro: corsa/anello nuovo o riproiezione su un altro
-        // ramo. Snap secco: raro e corretto (il bus è davvero ripartito altrove).
-        reset();
-        return rec.heading;
-      }
+      // Arco all'indietro: corsa/anello nuovo o riproiezione su un altro
+      // ramo. Snap secco: raro e corretto (il bus è davvero ripartito altrove).
+      if (ds < -30) return reset();
       // Passando da mrcruns a Runs (o viceversa) il ritardo del dato cambia di
       // diversi secondi: ds/dt darebbe una velocità falsa, si tiene la precedente.
-      if (rec.fixEvery === bus.fixEvery) {
+      if (known && rec.fixEvery === bus.fixEvery) {
+        const dt = Math.min(60, Math.max(bus.fixEvery ? A.RUNS_MIN_DT_S : A.MIN_DT_S, (now - rec.lastFixAt) / 1000));
         const vNew = Math.min(A.MAX_SPEED_MPS, Math.max(0, ds / dt));
-        rec.speed = rec.speed == null ? vNew : 0.4 * rec.speed + 0.6 * vNew;
+        // Il primo intervallo è il meno affidabile (non si sa quanto fosse
+        // vecchio il primo fix): si media con l'andatura tipica.
+        rec.speed = 0.4 * (rec.speed == null ? A.CRUISE_MPS : rec.speed) + 0.6 * vNew;
+        if (p.s < rec.s) rec.speed *= 0.7; // previsione troppo veloce: probabilmente è ferma
+        if (rec.speed < A.MIN_SPEED_MPS) rec.speed = 0;
       }
       rec.fixEvery = bus.fixEvery;
-      if (rec.speed != null && rec.speed < A.MIN_SPEED_MPS) rec.speed = 0;
-
-      const gap = p.s - rec.s;
-      if (gap > A.SNAP_M) {
-        rec.s = p.s;
+      if (silent || p.s - rec.s > A.SNAP_M) {
+        rec.s = Math.max(rec.s, p.s);
         rec.segIdx = p.segIdx;
-        rec.heading = this.trackPointAt(geom, p.s, p.segIdx).heading;
-      } else if (gap < 0) {
-        // Avevamo estrapolato oltre il fix reale (bus fermo alla fermata):
-        // mai retromarcia — posizione tenuta, velocità smorzata; il nuovo
-        // capS (sotto rec.s) congela il marker finché la realtà non arriva.
-        if (rec.speed != null) rec.speed *= 0.7;
+        rec.v = 0;
+        rec.dispHeading = null;
+        rec.heading = this.trackPointAt(geom, rec.s, rec.segIdx).heading;
       }
       rec.lastFixS = p.s;
       rec.lastFixAt = now;
-      rec.capS = p.s + Math.min(A.MAX_EXTRAP_M, A.EXTRAP_FRACTION * (rec.speed || 0) * (bus.fixEvery || A.EXPECTED_FIX_S));
-    } else if (now - rec.lastFixAt > A.STOPPED_AFTER_MS) {
-      // ≥2 fix GPS senza spostamento: fermo davvero (capolinea, sosta lunga).
-      rec.speed = 0;
+    } else if (now - rec.lastFixAt > (rec.fixEvery ? A.RUNS_STOPPED_AFTER_MS : A.STOPPED_AFTER_MS)) {
+      rec.speed = 0; // più fix GPS senza spostamento: fermo davvero
     }
     return rec.heading;
+  }
+
+  // Dove sarà la vettura `seconds` dopo l'ultimo fix: andatura fra la tipica e
+  // quella osservata, con una sosta a ogni fermata incontrata.
+  predictTrackS(rec, seconds) {
+    const A = CONFIG.ANIM;
+    if (!rec.speed) return rec.lastFixS; // ferma, o velocità ancora ignota
+    const cruise = rec.stopS.length ? (A.CRUISE_MPS + Math.max(2, rec.speed)) / 2 : rec.speed;
+    let s = rec.lastFixS;
+    let left = seconds;
+    for (const stop of rec.stopS) {
+      if (stop === null || stop < s - A.AT_STOP_M) continue;
+      if (Math.abs(stop - rec.lastFixS) <= A.AT_STOP_M) { left -= 0.6 * A.DWELL_S; continue; } // sosta già iniziata
+      if (left <= (stop - s) / cruise) break;
+      left -= (stop - s) / cruise + A.DWELL_S;
+      s = stop;
+    }
+    return Math.min(rec.geom.total, s + cruise * Math.max(0, left));
+  }
+
+  // Secondi trascorsi dal rilevamento, fino al massimo oltre cui non si prevede.
+  getFixAge(rec, now) {
+    const A = CONFIG.ANIM;
+    const age = (now - rec.lastFixAt) / 1000;
+    return rec.fixEvery ? Math.min(age, A.RUNS_HORIZON_S) : Math.min(age, A.HORIZON_S) + A.LEAD_S;
   }
 
   // Posizione animata corrente di una vettura, o null se non animata.
   getAnimatedCoords(key) {
     const rec = this.state.anim.byKey[key];
     if (!rec) return null;
-    const geom = this.getTrackGeometry(rec.trackKey);
-    if (!geom) return null;
-    const pt = this.trackPointAt(geom, rec.s, rec.segIdx);
+    const pt = this.trackPointAt(rec.geom, rec.s, rec.segIdx);
     return [pt.lat, pt.lng];
   }
 
@@ -6470,16 +6588,11 @@ class BusMagoApp {
   }
 
   // Avvia/ferma il loop secondo lo stato: fermo con documento nascosto,
-  // reduced-motion o nessun record che possa ancora avanzare. NON si ferma
-  // durante map-interacting: il CSS disattiva già l'easing, e fermarlo
-  // bloccherebbe il follow (il cui setView genera movestart).
+  // reduced-motion o nessuna vettura che debba ancora muoversi.
   syncBusAnimator() {
     const anim = this.state.anim;
-    // Avanzabile = c'è strada davanti E una velocità che la percorra
-    // (stimata, oppure il gap di ricongiungimento). Stessa semantica del loop.
-    const canRun = !document.hidden && !this._reducedMotion &&
-      Object.values(anim.byKey).some(r =>
-        r.s < Math.max(r.capS, r.lastFixS) && ((r.speed || 0) > 0 || r.s < r.lastFixS));
+    const canRun = !document.hidden && !this._reducedMotion && Object.values(anim.byKey).some(r =>
+      r.v > 0.05 || r.s < this.predictTrackS(r, this.getFixAge(r, Infinity)) - 0.3);
     if (canRun && anim.rafId == null) {
       anim.lastStepTs = 0;
       anim.rafId = requestAnimationFrame(this._busAnimStep);
@@ -6488,57 +6601,44 @@ class BusMagoApp {
     }
   }
 
-  // Un SOLO loop rAF per tutti i bus; posizioni applicate ogni STEP_MS (~8fps,
-  // lisciate dalla transition corta .bus-anim: a velocità urbane i passi sono
-  // ~1px, il 60fps sarebbe lavoro sprecato).
+  // Un SOLO loop rAF per tutti i bus. Il calcolo è a ogni fotogramma; il DOM si
+  // tocca solo quando lo spostamento è visibile (_placeMarker).
   _busAnimStep(ts) {
+    const A = CONFIG.ANIM;
     const anim = this.state.anim;
     anim.rafId = requestAnimationFrame(this._busAnimStep);
-    if (anim.lastStepTs === 0) { anim.lastStepTs = ts; return; }
-    if (ts - anim.lastStepTs < CONFIG.ANIM.STEP_MS) return;
-    const dt = Math.min(1, (ts - anim.lastStepTs) / 1000); // clamp anti-throttling
+    const dt = anim.lastStepTs ? Math.min(0.25, (ts - anim.lastStepTs) / 1000) : 0;
     anim.lastStepTs = ts;
-
     const map = this.state.map;
-    if (!map) return;
+    if (!map || dt <= 0) return;
+    const now = Date.now();
     const zoomScale = this.getBusIconZoomScale(map.getZoom());
-    let anyAdvanceable = false;
+    let anyMoving = false;
 
     Object.keys(anim.byKey).forEach(key => {
       const rec = anim.byKey[key];
-      const geom = this.getTrackGeometry(rec.trackKey);
-      if (!geom) return;
-      // capS con pavimento a lastFixS: il fix reale è sempre raggiungibile.
-      const limit = Math.min(Math.max(rec.capS, rec.lastFixS), geom.total);
-      const remaining = limit - rec.s;
-      if (remaining < 0.3) return; // già al tetto: fermo, niente da disegnare
-      // Ricongiungimento morbido: al gap col fix nuovo si aggiunge velocità
-      // che decade a zero man mano che il gap si chiude (~REJOIN_S secondi).
-      const target = (rec.speed || 0) + Math.max(0, rec.lastFixS - rec.s) / CONFIG.ANIM.REJOIN_S;
-      // Filtro passa-basso sulla velocità mostrata: quando arriva un fix nuovo
-      // il bonus di ricongiungimento nasce di colpo (gap grande subito dopo
-      // l'aggiornamento) — senza filtro il bus scatterebbe avanti invece di
-      // accelerare dolcemente. rec.dispV vive nel record, non resettato dai fix.
-      rec.dispV = rec.dispV == null ? target : rec.dispV + (target - rec.dispV) * 0.15;
-      // Decelera negli ultimi metri prima del tetto invece di fermarsi di scatto.
-      const DECEL_ZONE_M = 6;
-      const vEff = remaining < DECEL_ZONE_M ? rec.dispV * (remaining / DECEL_ZONE_M) : rec.dispV;
-      if (vEff > 0.01) anyAdvanceable = true;
-      const sNew = Math.min(rec.s + vEff * dt, limit);
-      if (sNew <= rec.s) return;
-
-      const pt = this.trackPointAt(geom, sNew, rec.segIdx);
+      const age = this.getFixAge(rec, now);
+      const goal = this.predictTrackS(rec, age);
+      const wanted = Math.min(A.CATCH_UP_MPS, Math.max(0,
+        this.predictTrackS(rec, age + 1) - goal + (goal - rec.s) / A.CATCH_UP_S));
+      rec.v += Math.max(-A.BRAKE_MPS2 * dt, Math.min(A.ACCEL_MPS2 * dt, wanted - rec.v));
+      const followed = this.state.isFollowing && this.state.selectedVehicleKey === key;
+      const sNew = Math.min(rec.geom.total, rec.s + rec.v * dt);
+      if (sNew - rec.s < 1e-4) {
+        if (followed) this._followStep(map, this.trackPointAt(rec.geom, rec.s, rec.segIdx), dt, ts);
+        return;
+      }
+      anyMoving = true;
+      const pt = this.trackPointAt(rec.geom, sNew, rec.segIdx);
       rec.s = sNew;
       rec.segIdx = pt.segIdx;
-      // Filtro passa-basso anche sull'heading mostrato (arco breve, come
-      // _cumDropRot): il lookahead di headingAlongTrack riduce già gli scarti
-      // vicino alle fermate ma non li azzera (la finestra può ricadere dentro
-      // la micro-deviazione); smorzare il CAMBIO di direzione nel tempo pulisce
-      // anche quel residuo.
+      // Filtro sull'heading mostrato (arco breve, come _cumDropRot): il
+      // lookahead di headingAlongTrack riduce già gli scarti vicino alle
+      // fermate ma non li azzera.
       if (rec.dispHeading == null) rec.dispHeading = pt.heading;
       else {
         const hDelta = ((pt.heading - rec.dispHeading) % 360 + 540) % 360 - 180;
-        rec.dispHeading += hDelta * 0.3;
+        rec.dispHeading += hDelta * (1 - Math.exp(-dt / A.TURN_S));
       }
       const smoothHeading = ((rec.dispHeading % 360) + 360) % 360;
       rec.heading = smoothHeading;
@@ -6549,32 +6649,56 @@ class BusMagoApp {
       }
 
       const marker = this.state.busMarkers[key];
-      if (!marker) return;
-      const el = marker.getElement();
-      const isFollowedNow = this.state.isFollowing && this.state.selectedVehicleKey === key;
-      if (el) {
-        // Riapplicata a ogni passo: sopravvive alle ricreazioni via setIcon.
-        if (!el.classList.contains('bus-anim')) el.classList.add('bus-anim');
-        // Bus seguito: la posizione si applica di scatto (nessuna transition
-        // propria) perché ci pensa il pan della mappa qui sotto a fornire
-        // tutta la fluidità — due animazioni indipendenti sulla stessa
-        // traslazione (marker + mappa) battevano leggermente fuori fase,
-        // percepito come un tremolio ("balla") durante il follow.
-        el.classList.toggle('bus-following', isFollowedNow);
-      }
-      marker.setLatLng([pt.lat, pt.lng]);
-      this._writeMarkerRotation(marker, smoothHeading, zoomScale);
-
-      if (isFollowedNow) {
-        this.state.lastFollowCoords = [pt.lat, pt.lng];
-        map.panTo(this.followCenter(L.latLng(pt.lat, pt.lng)), {
-          animate: true, noMoveStart: true,
-          duration: 0.16, easeLinearity: 1
-        });
-      }
+      if (marker && this._placeMarker(marker, pt.lat, pt.lng)) this._writeMarkerRotation(marker, smoothHeading, zoomScale);
+      if (followed) this._followStep(map, pt, dt, ts);
     });
 
-    if (!anyAdvanceable) this.syncBusAnimator(); // tutti fermi/al cap: loop spento
+    if (!anyMoving) this.syncBusAnimator(); // tutti fermi: loop spento se nessuno deve ripartire
+  }
+
+  // Posizione di un punto nel riquadro della mappa SENZA arrotondare al pixel,
+  // come fa invece Leaflet: a velocità urbane un bus fa pochi pixel al secondo
+  // e si muoverebbe a scatti.
+  _exactLayerPoint(map, lat, lng) {
+    return map.project([lat, lng]).subtract(map.getPixelOrigin());
+  }
+
+  // Ritorna true se il marker è stato spostato.
+  _placeMarker(marker, lat, lng) {
+    const map = this.state.map;
+    const el = marker.getElement();
+    if (!el) return false;
+    marker._latlng = L.latLng(lat, lng); // setLatLng arrotonderebbe la posizione
+    if (this._zoomAnimating) return false; // lo zoom lo sta animando Leaflet
+    if (!el.classList.contains('bus-anim')) el.classList.add('bus-anim');
+    const pos = this._exactLayerPoint(map, lat, lng);
+    const drawn = L.DomUtil.getPosition(el);
+    if (drawn && Math.abs(pos.x - drawn.x) + Math.abs(pos.y - drawn.y) < CONFIG.ANIM.MIN_DRAW_PX) return false;
+    L.DomUtil.setPosition(el, pos);
+    return true;
+  }
+
+  // La mappa insegue la vettura seguita con un leggero ritardo, anche lei
+  // senza arrotondamenti. Ferma mentre l'utente zooma o un pan è in corso.
+  _followStep(map, pt, dt, ts) {
+    if (this._zoomAnimating || map.getContainer().classList.contains('map-interacting')) return;
+    const settle = ts - this._moveEndAt > 1000;
+    if (settle) {
+      this._moveEndAt = ts;
+      this._followOffset = this.getFollowOffset();
+    }
+    const pane = map.getPane('mapPane');
+    const panePos = L.DomUtil.getPosition(pane);
+    const size = map.getSize();
+    const off = this._exactLayerPoint(map, pt.lat, pt.lng).add(panePos)
+      .subtract([size.x / 2, size.y / 2 + (this._followOffset || 0)]);
+    if (Math.abs(off.x) + Math.abs(off.y) < CONFIG.ANIM.MIN_DRAW_PX) return;
+    this.state.lastFollowCoords = [pt.lat, pt.lng];
+    L.DomUtil.setPosition(pane, panePos.subtract(off.multiplyBy(1 - Math.exp(-dt / CONFIG.ANIM.CAMERA_S))));
+    map.fire('move');
+    // Riquadri, tracciati e fermate si aggiornano a fine movimento: una volta
+    // al secondo basta.
+    if (settle) map.fire('moveend');
   }
 
   // Rotazione cumulativa ad arco breve: il nuovo angolo resta a ±180° dal

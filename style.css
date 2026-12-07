@@ -233,14 +233,11 @@ input:focus-visible,
   transition: transform 1.2s cubic-bezier(0.4, 0, 0.2, 1);
   will-change: transform;
 }
-/* Marker animati dal dead-reckoning: passi ~120ms lisciati da una transition
-   corta; la 1.2s standard combatterebbe i setLatLng frequenti dell'animatore. */
-.bus-icon-wrapper.bus-anim { transition: transform 0.18s linear; }
-/* Bus seguito: la fluidità la dà il pan della mappa (stesso spostamento),
-   quindi la posizione del marker si applica di scatto — due transition
-   indipendenti sulla stessa traslazione (marker + mappa) sfasavano un po'
-   generando un lieve tremolio durante il follow. */
-.bus-icon-wrapper.bus-anim.bus-following { transition: none; }
+/* Marker mossi dall'animatore a ogni fotogramma: una transition li farebbe
+   restare indietro. */
+.bus-icon-wrapper.bus-anim,
+.bus-icon-wrapper.bus-anim .bus-marker-wrap,
+.bus-icon-wrapper.bus-anim .bus-drop span { transition: none; }
 .leaflet-container.map-interacting .bus-icon-wrapper { transition: none; }
 .bus-marker-wrap,
 .bus-drop span { transition: transform 0.5s ease; }
@@ -754,7 +751,7 @@ body:has(#legend[style*="block"]) .map-search-menu-btn { background-color: var(-
   font-weight: 600;
   font-size: 14px;
   color: var(--text-secondary);
-  white-space: nowrap;
+  text-align: right;
 }
 
 /* =====================================================
