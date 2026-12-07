@@ -22,6 +22,7 @@ const requested = [];       // codici fermata chiesti all'API finta
 let stopResponses = {};     // codice fermata -> corse
 let busoneFeed = { entity: [] };
 let tplDown = false;
+let runsResponses = {};     // come stopResponses, per l'endpoint Runs
 
 const context = {
   window: { innerWidth: 1200 },
@@ -36,6 +37,8 @@ const context = {
   fetch: async url => {
     const u = String(url);
     if (u.includes('busone.app')) return { ok: true, json: async () => busoneFeed };
+    const fast = /\/Runs\?StopCode=([^&]+)/.exec(u);
+    if (fast) return { ok: !tplDown, status: 429, json: async () => runsResponses[fast[1]] || [] };
     const m = /mrcruns\?StopCode=([^&]+)/.exec(u);
     if (m) {
       requested.push(m[1]);
@@ -68,7 +71,8 @@ app.legendDiv = el();
 app.initConnectionBanner();
 app.initVisibility();
 app._rateSlot = async () => {};
-app.scheduleNextRefresh = () => {};
+const scheduled = [];       // { ms, probe } chiesti dall'app
+app.scheduleNextRefresh = (ms, probe = false) => { scheduled.push({ ms, probe }); };
 app.showToast = () => {};
 app.state.staticTransit.data = JSON.parse(fs.readFileSync('trips.json', 'utf8'));
 const data = app.state.staticTransit.data;
@@ -140,6 +144,63 @@ const resetCycleState = () => {
   const targetedCount = new Set(requested).size;
   assert(requested.includes(target), 'la fermata bersaglio va interrogata');
   assert(targetedCount < fullCount, `il ciclo mirato (${targetedCount}) deve chiedere meno del completo (${fullCount})`);
+
+  // --- sonda: senza cambi si ferma alla spia, con un cambio chiama il giro completo
+  assert.deepEqual(scheduled.pop(), { ms: CONFIG.REFRESH.PROBE_MS, probe: true });
+  const spia = app._heartbeat.code;
+  requested.length = 0;
+  await app.probeTick();
+  assert.deepEqual(requested, [spia], 'senza cambi si interroga solo la spia');
+  assert.equal(scheduled.pop().probe, true);
+  stopResponses = { [spia]: [run(seenAt, busAt + 1, 'V1')] };
+  await app.probeTick();
+  assert.deepEqual(scheduled.pop(), { ms: CONFIG.REFRESH.BATCH_SETTLE_MS, probe: false });
+  app.expireStopCache(app._batchAt);
+  assert(app.state.stopCache.entries[spia].expiresAt > Date.now(), 'la risposta che ha rivelato il blocco resta buona');
+
+  // --- fermate in disaccordo: vince la risposta più recente, in qualsiasi ordine
+  const older = String(fixture.pattern[seenAt - 1]), newer = String(fixture.pattern[seenAt]);
+  app.state.stopCache.entries[older] = { data: [], expiresAt: 0, okAt: Date.now() - 9000 };
+  app.state.stopCache.entries[newer] = { data: [], expiresAt: 0, okAt: Date.now() };
+  for (const order of [[older, newer], [newer, older]]) {
+    const map = {};
+    order.forEach(code => { map[code] = [run(code === newer ? seenAt : seenAt - 1, code === newer ? 8 : 6, 'V1')]; });
+    const out = await app.renderCycle(map, app.state.refreshControl.requestSeq);
+    assert.deepEqual(out.find(b => b.vehicle === 'V1').coords, [at(8).lat, at(8).lng]);
+  }
+
+  // --- Runs: riconosce la corsa senza matricola, ignora le altre
+  const ref = run(seenAt, 8, 'V1');
+  const fastRun = { ...ref, Vehicle: null, Race: '999', Latitude: at(8).lat + 0.0005 };
+  assert.equal(app.matchRun([{ ...fastRun, Time: '2026-11-16T00:00:00' }, { ...fastRun, IsStarted: false }], ref, [at(8).lat, at(8).lng]), null);
+  assert.equal(app.matchRun([{ ...fastRun, Latitude: at(8).lat + 0.05 }], ref, [at(8).lat, at(8).lng]), null, 'troppo lontana');
+  assert.equal(app.matchRun([fastRun], ref, [at(8).lat, at(8).lng]), fastRun);
+  // e il giro mrcruns successivo, in ritardo, non la riporta indietro
+  app.state.selectedVehicleKey = 'V1';
+  const followed = app.getFastBus();
+  resetCycleState();
+  const followStop = followed.targetStop;
+  const followIndex = fixture.pattern.indexOf(followStop);
+  stopResponses = { [followStop]: [run(followIndex, 8, 'V1')] };
+  runsResponses = { [followStop]: [{ ...run(followIndex, 9, null), Race: '999' }] };
+  await app.refreshFastVehicle(new AbortController().signal);
+  const fastCoords = app.getFastBus().coords;
+  assert(app.haversineMeters(...fastCoords, at(9).lat, at(9).lng) < 1);
+  assert.equal(app.getFastBus().race, fixture.race, 'la Race di Runs non va usata');
+  const late = await app.renderCycle(stopResponses, app.state.refreshControl.requestSeq);
+  assert.deepEqual(late.find(b => b.vehicle === 'V1').coords, fastCoords);
+  app.state.selectedVehicleKey = null;
+  app._fastFix = null;
+  runsResponses = {};
+
+  // --- andata e ritorno sulla stessa strada: la proiezione resta sul suo ramo
+  const road = [];
+  for (let i = 0; i <= 10; i++) road.push({ lat: 45.65, lng: 13.77 + i * 0.001 });
+  const outAndBack = app._geomFromPts([...road, ...road.slice(0, -1).reverse()]);
+  const total = outAndBack.cum[outAndBack.cum.length - 1];
+  const back = app.projectNear(outAndBack, 45.65, 13.772, total * 0.85, 500, 35);
+  assert(Math.abs(back.s - total * 0.9) < 2, 'ritorno confuso con andata');
+  assert(app.projectNear(outAndBack, 45.65, 13.772, null, 0, 35).s < total / 2);
 
   // --- vettura sparita: la linea torna per un ciclo al campionamento completo
   stopResponses = {};
