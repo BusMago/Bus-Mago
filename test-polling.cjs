@@ -211,13 +211,27 @@ const resetCycleState = () => {
   assert.deepEqual(app.holdFastFix(fromTpl(10)).coords, fromTpl(10).coords);
   app._fastFixes.clear();
 
+  // --- la risposta chiesta per un'altra vettura aggiorna anche questa
+  app.applyPassingRuns([run(followIndex, 10, null)], followStop, { key: 'ALTRA' });
+  const passing = app.state.lastEnrichedBuses.find(b => b.vehicle === 'V1');
+  assert(app.haversineMeters(...passing.coords, at(10).lat, at(10).lng) < 1);
+  app._fastFixes.clear();
+  app._runsAskedAt.clear();
+
   // --- Runs per le vetture inquadrate: ognuna a turno, non a ogni giro
   assert.equal(app.pickFleetQuery().bus.vehicle, 'V1');
   assert.equal(app.pickFleetQuery(), null);
   app._runsAskedAt.clear();
-  app.state.map.getBounds = () => ({ pad() { return this; }, contains: () => false });
-  assert.equal(app.pickFleetQuery(), null, 'fuori dalla mappa non si chiede');
+  const onlyV1 = app.state.lastEnrichedBuses;
+  const v1 = onlyV1.find(b => b.vehicle === 'V1');
+  app.state.busMarkers.LONTANA = app.state.busMarkers.V1;
+  app.state.lastEnrichedBuses = [{ ...v1, vehicle: 'LONTANA', key: 'LONTANA', coords: [45.5, 13.5] }, v1];
+  app.state.map.getBounds = () => ({ pad() { return this; }, contains: c => c[0] > 45.55 });
+  assert.equal(app.pickFleetQuery().bus.vehicle, 'V1', 'prima le vetture inquadrate');
+  assert.equal(app.pickFleetQuery().bus.vehicle, 'LONTANA', 'poi le altre');
   app.state.map.getBounds = everywhere;
+  app.state.lastEnrichedBuses = onlyV1;
+  delete app.state.busMarkers.LONTANA;
   delete app.getRunsQuery;
   runsResponses = {};
 
@@ -244,9 +258,21 @@ const resetCycleState = () => {
   assert.equal(app.state.anim.byKey.VEL.speed, speedBefore);
   delete app.state.anim.byKey.VEL;
 
+  // --- correzione grande: il marker parte da dov'era e scivola sul punto nuovo
+  app.feedAnimatorFix(onTrack(300, 10), 'VEL', true);
+  app.feedAnimatorFix(onTrack(900, 10), 'VEL', true);
+  const jumped = app.state.anim.byKey.VEL;
+  const from = onTrack(300, 10).coords;
+  const drawnAt = app.getShownPoint(jumped);
+  assert(Math.abs(jumped.s - 900) < 1 && app.haversineMeters(...from, drawnAt.lat, drawnAt.lng) < 1);
+  app.state.anim.lastStepTs = 1;
+  for (let i = 1; i <= 600; i++) app._busAnimStep(1 + i * 1000 / 60);
+  assert.equal(jumped.shift, null);
+  delete app.state.anim.byKey.VEL;
+
   // --- animazione: mai indietro, niente strappi, sosta alla fermata, poi ferma
   const straight = app._geomFromPts([{ lat: 45.6, lng: 13.8 }, { lat: 45.62, lng: 13.8 }]);
-  const anim = { geom: straight, stopS: [150], s: 0, segIdx: 0, v: 0, speed: 6, heading: 0, fixEvery: 10, lastFixS: 60, lastFixAt: Date.now() };
+  const anim = { geom: straight, stopS: [150], s: 0, segIdx: 0, v: 0, speed: 6, heading: 0, fixEvery: 10, still: true, lastFixS: 60, lastFixAt: Date.now() };
   assert(app.predictTrackS(anim, 5) > 80);
   assert.equal(app.predictTrackS(anim, 18 + 8), 150, 'durante la sosta resta alla fermata');
   assert.equal(app.predictTrackS({ ...anim, speed: null }, 10), 60, 'senza velocità nota non si prevede');
@@ -273,6 +299,15 @@ const resetCycleState = () => {
   for (let i = 0; i <= 10; i++) road.push({ lat: 45.65, lng: 13.77 + i * 0.001 });
   const outAndBack = app._geomFromPts([...road, ...road.slice(0, -1).reverse()]);
   const total = outAndBack.cum[outAndBack.cum.length - 1];
+  // ...anche alla prima osservazione, grazie a orario e ritardo
+  const clockNow = new Date();
+  const loopTrip = { tripKey: 'ANELLO', startMinute: clockNow.getHours() * 60 + clockNow.getMinutes() - 8, timePattern: [0, 5, 10] };
+  app.getStaticTripMatch = () => loopTrip;
+  app._tripProgress.set('ANELLO', { geom: outAndBack, stopS: [0, total / 2, total] });
+  app.getTripProgress = () => app._tripProgress.get('ANELLO');
+  app.computeDelayMinutes = () => 0;
+  assert(app.getTripPosition({ vehicle: 'NUOVA', coords: [45.65, 13.773] }).s > total / 2);
+  ['getStaticTripMatch', 'getTripProgress', 'computeDelayMinutes'].forEach(k => delete app[k]);
   const back = app.projectNear(outAndBack, 45.65, 13.772, total * 0.85, 500, 35);
   assert(Math.abs(back.s - total * 0.9) < 2, 'ritorno confuso con andata');
   assert(app.projectNear(outAndBack, 45.65, 13.772, null, 0, 35).s < total / 2);
