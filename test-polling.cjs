@@ -160,6 +160,65 @@ const resetCycleState = () => {
   app.expireStopCache(app._batchAt);
   assert(app.state.stopCache.entries[spia].expiresAt > Date.now(), 'la risposta che ha rivelato il blocco resta buona');
 
+  // --- giro tagliato dal timeout: la ripresa aspetta la richiesta lenta, non la rifà
+  const quickFetch = context.fetch;
+  const slowStop = configs.find(c => c.code === fixture.lineCode).terminals.map(String).find(c => c !== spia);
+  let release = null, slowSignal = null;
+  context.fetch = (url, options) => (String(url).includes(`mrcruns?StopCode=${slowStop}&`)
+    ? new Promise((resolve, reject) => {
+      requested.push(slowStop);
+      slowSignal = options.signal;
+      slowSignal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+      release = () => resolve({ ok: true, json: async () => [] });
+    })
+    : quickFetch(url, options));
+  app.getRefreshIntervalMs = () => 0; // taglio dopo 3 s
+  resetCycleState();
+  await app.refreshData();
+  assert(app._continuations === 1 && !slowSignal.aborted && app.state.lastEnrichedBuses.some(b => b.vehicle === 'V1'));
+  setTimeout(() => release(), 50);
+  await app.refreshData();
+  assert.equal(requested.filter(c => c === slowStop).length, 1);
+  assert.equal(app._continuations, 0);
+  // finite le riprese la richiesta si annulla e libera la connessione
+  resetCycleState();
+  app._continuations = CONFIG.REFRESH.MAX_CONTINUATIONS;
+  await app.refreshData();
+  assert(app._continuations === 0 && slowSignal.aborted);
+  // avvio con API lenta: nessuna risposta in tempo, ma le richieste restano vive
+  const allSignals = [];
+  context.fetch = (url, options) => {
+    if (!String(url).includes('mrcruns')) return quickFetch(url, options);
+    allSignals.push(options.signal);
+    return new Promise((resolve, reject) => options.signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError'))));
+  };
+  resetCycleState();
+  await app.refreshData();
+  assert(app._continuations === 1 && allSignals.length && allSignals.every(s => !s.aborted));
+  app.state.refreshControl.abortController.abort();
+  app._continuations = 0;
+  app.state.connection.consecutiveErrors = 0;
+  delete app.getRefreshIntervalMs;
+  context.fetch = quickFetch;
+  // API che rifiuta: errore subito anche con la cache recente, poi una fermata sola
+  resetCycleState();
+  await app.refreshData();
+  app._batchAt = Date.now() + 1;
+  await new Promise(r => setTimeout(r, 5));
+  tplDown = true;
+  await app.refreshData();
+  assert.equal(app.state.connection.consecutiveErrors, 1);
+  assert.equal(scheduled.pop().probe, true);
+  requested.length = 0;
+  await app.probeTick();
+  assert.equal(requested.length, 1);
+  assert.equal(app.state.connection.consecutiveErrors, 2);
+  tplDown = false;
+  resetCycleState();
+  await app.probeTick();
+  assert(requested.length > 5, 'la fermata risponde: giro completo');
+  assert.equal(app.state.connection.consecutiveErrors, 0);
+
   // --- fermate in disaccordo: vince la risposta più recente, in qualsiasi ordine
   const older = String(fixture.pattern[seenAt - 1]), newer = String(fixture.pattern[seenAt]);
   app.state.stopCache.entries[older] = { data: [], expiresAt: 0, okAt: Date.now() - 9000 };
@@ -387,6 +446,11 @@ const resetCycleState = () => {
   resetCycleState();
   await app.refreshData();
   assert.equal(app.state.connection.consecutiveErrors, 1, 'un ciclo senza risposte TPL resta un errore');
+  assert(app.state.lastEnrichedBuses.some(b => b.vehicle === 'H1' && b.provisional));
+  // e la prova su una fermata sola continua ad aggiornare le posizioni di riserva
+  app.state.lastEnrichedBuses = [];
+  await app.probeTick();
+  assert.equal(app.state.connection.consecutiveErrors, 2);
   assert(app.state.lastEnrichedBuses.some(b => b.vehicle === 'H1' && b.provisional));
 
   // --- fine corsa: resta in sosta con la prossima partenza, non un guasto di rete

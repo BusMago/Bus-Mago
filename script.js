@@ -400,6 +400,7 @@ class BusMagoApp {
     this._fastFixes = new Map();      // vettura -> ultimo fix Runs { race, coords, at }
     this._runsAskedAt = new Map();    // vettura -> ultima richiesta Runs
     this._fleetActive = 0;
+    this._testStop = null;            // fermata da provare con l'API in errore
     this._fleetReady = false;         // true dopo un giro completo non tagliato
     this._zoomAnimating = false;
     this._moveEndAt = 0;
@@ -1308,12 +1309,16 @@ class BusMagoApp {
     }
   }
 
+  // Ripiego su errore/timeout: l'ultima risposta reale, ma solo se recente.
+  // Oltre, le vetture resterebbero congelate a tempo indeterminato.
+  staleRuns(entry) {
+    return entry && Date.now() - (entry.okAt || 0) < CONFIG.BUSONE.NEWER_BY_MS ? entry.data : [];
+  }
+
   async fetchStopRuns(stopCode, signal = null, urgent = false) {
     const cached = this.state.stopCache.entries[stopCode];
     if (cached && cached.expiresAt > Date.now()) return cached.data;
-    // Ripiego su errore/timeout: l'ultima risposta reale, ma solo se recente.
-    // Oltre, le vetture resterebbero congelate a tempo indeterminato.
-    const stale = () => (cached && Date.now() - (cached.okAt || 0) < CONFIG.BUSONE.NEWER_BY_MS ? cached.data : []);
+    const stale = () => this.staleRuns(cached);
 
     const inFlight = this.state.stopCache.inFlight[stopCode];
     if (inFlight) return inFlight;
@@ -1343,7 +1348,7 @@ class BusMagoApp {
           return stale();
         }
         const fallback = stale();
-        this.state.stopCache.entries[stopCode] = { data: fallback, expiresAt: Date.now() + 1000, okAt: cached ? cached.okAt || 0 : 0 };
+        this.state.stopCache.entries[stopCode] = { data: fallback, expiresAt: Date.now() + 1000, okAt: cached ? cached.okAt || 0 : 0, failedAt: Date.now() };
         return fallback;
       })
       .finally(() => {
@@ -3862,18 +3867,21 @@ class BusMagoApp {
 
   // Una fermata spia e quella aperta nel pannello. Se la
   // spia mostra posizioni nuove il blocco GPS è cambiato: giro completo.
+  // Con l'API in errore prova una fermata: insistere con i giri completi
+  // allungherebbe un blocco.
   async probeTick() {
     const control = this.state.refreshControl;
     if (document.hidden || control.inFlight) return; // refreshData si riprogramma da sé
     const hb = this._heartbeat;
-    if (!hb || Date.now() - this._sweepAt >= CONFIG.REFRESH.FULL_MAX_MS) return this.refreshData();
+    const failing = this.state.connection.consecutiveErrors > 0 && this._testStop;
+    if (!failing && (!hb || Date.now() - this._sweepAt >= CONFIG.REFRESH.FULL_MAX_MS)) return this.refreshData();
 
     const seq = control.requestSeq;
     const controller = new AbortController();
     control.abortController = controller;
     const deadline = setTimeout(() => controller.abort(), CONFIG.REFRESH.PROBE_TIMEOUT_MS);
     const startedAt = Date.now();
-    const stops = [...new Set([hb.code, this.state.stopPanel.code].filter(Boolean))];
+    const stops = failing ? [failing] : [...new Set([hb.code, this.state.stopPanel.code].filter(Boolean))];
     stops.forEach(code => {
       const entry = this.state.stopCache.entries[code];
       if (entry) entry.expiresAt = startedAt - 1;
@@ -3883,8 +3891,22 @@ class BusMagoApp {
     // Superata da un giro completo, dal background o da una ripresa.
     if (document.hidden || seq !== control.requestSeq || control.abortController !== controller) return;
 
-    const entry = this.state.stopCache.entries[hb.code];
-    if (!entry || (entry.okAt || 0) < startedAt) return this.refreshData(); // sonda fallita: decide il giro completo
+    const entry = this.state.stopCache.entries[stops[0]];
+    const answered = entry && (entry.okAt || 0) >= startedAt;
+    if (failing && !answered) {
+      this.noteRefreshError(new Error('Nessuna risposta dal server'));
+      // Le posizioni di riserva (BusOne) continuano ad aggiornarsi.
+      this.fetchBusOneHints();
+      const cachedMap = {};
+      Object.keys(this.state.lastStopDataMap || {}).forEach(code => {
+        cachedMap[code] = this.staleRuns(this.state.stopCache.entries[code]);
+      });
+      const enriched = await this.renderCycle(cachedMap, seq);
+      if (!enriched || document.hidden) return;
+      this.setConnectionBannerDelayed(enriched.some(b => b.provisional));
+      return this.scheduleProbe();
+    }
+    if (failing || !answered) return this.refreshData(); // sonda fallita: decide il giro completo
     const positions = this.heartbeatPositions(entry.data);
     const common = [...positions.keys()].filter(k => hb.positions.has(k));
     if (!common.length || common.some(k => positions.get(k) !== hb.positions.get(k))) {
@@ -4102,6 +4124,7 @@ class BusMagoApp {
     this._trackGeom.clear();
     this.state.lastEnrichedBuses = [];
     this._fleetReady = false;
+    this._continuations = 0;
     this.state.lastStopDataMap = null;
     this.state.stopCache = {
       entries: {},
@@ -4132,13 +4155,30 @@ class BusMagoApp {
   // Dopo un giro completo: riprende subito quello tagliato dal timeout, ripete
   // a cadenza normale se c'è qualcosa da recuperare, altrimenti passa alla sonda.
   scheduleAfterSweep(completed, cutOff) {
-    const resume = completed && cutOff && this._heartbeat && this._continuations < CONFIG.REFRESH.MAX_CONTINUATIONS;
+    const resume = cutOff && this._continuations < CONFIG.REFRESH.MAX_CONTINUATIONS;
     this._continuations = resume ? this._continuations + 1 : 0;
     if (completed && !resume) this._fleetReady = true;
     if (this._fullPending) return;
     if (resume) this.scheduleNextRefresh(250);
     else if (completed && this._heartbeat && !this._recoverLines.size && !this._pendingDeepLink) this.scheduleProbe();
+    // API in errore: una fermata sola finché non risponde (probeTick).
+    else if (this.state.connection.consecutiveErrors) this.scheduleProbe();
     else this.scheduleNextRefresh(this.getRefreshIntervalMs());
+  }
+
+  noteRefreshError(err) {
+    this.state.updateStatus.lastErrorAt = Date.now();
+    this.state.updateStatus.lastErrorMessage = (err && err.message) ? String(err.message) : 'Errore di connessione';
+    if (DEBUG) console.error("Errore aggiornamento dati", err);
+    // Dopo qualche errore consecutivo (anti-flap sul singolo timeout) il
+    // toast temporaneo lascia il posto al banner persistente.
+    this.state.connection.consecutiveErrors++;
+    if (this.state.connection.consecutiveErrors >= 3) {
+      this.showConnectionBanner();
+    } else if (!this.isConnectionBannerVisible()) {
+      this.showToast("Errore di connessione. Riprovo...", "error");
+    }
+    this.renderInfoPanel();
   }
 
   // Linea da interrogare: accesa, oppure quella su cui si sta viaggiando.
@@ -4165,10 +4205,11 @@ class BusMagoApp {
       }
     }
     
-    if (this.state.refreshControl.abortController) {
-      this.state.refreshControl.abortController.abort();
-    }
-    const controller = new AbortController();
+    // La ripresa di un giro tagliato aspetta le richieste già partite.
+    const previous = this.state.refreshControl.abortController;
+    const continuing = this._continuations > 0 && previous && !previous.signal.aborted;
+    if (previous && !continuing) previous.abort();
+    const controller = continuing ? previous : new AbortController();
     this.state.refreshControl.abortController = controller;
 
     const requestId = ++this.state.refreshControl.requestSeq;
@@ -4181,14 +4222,14 @@ class BusMagoApp {
     // Salvaguardia anti-stallo: senza un timeout, se anche UNA sola fermata non
     // risponde, Promise.all resterebbe appesa e il ciclo non si chiuderebbe,
     // bloccando ogni refresh successivo fino al reset di sicurezza a 30s (cicli
-    // congelati, posizioni vecchie). Allo scadere abortiamo le richieste lente:
-    // fetchStopRuns intercetta l'AbortError e restituisce l'ultimo dato in cache,
-    // così il ciclo si chiude con i dati parziali già arrivati e riparte in tempo.
+    // congelati, posizioni vecchie). Allo scadere il ciclo si chiude con i dati
+    // già arrivati (cache per gli altri). Le richieste lente NON si interrompono:
+    // le raccoglie la ripresa; si annullano solo se la ripresa non c'è.
     const cycleTimeoutMs = Math.max(3000, this.getRefreshIntervalMs() + 1500);
-    const cycleDeadline = setTimeout(() => {
-      cutOff = true;
-      try { controller.abort(); } catch {}
-    }, cycleTimeoutMs);
+    let cycleDeadline = null;
+    const cut = new Promise(resolve => {
+      cycleDeadline = setTimeout(() => { cutOff = true; resolve(); }, cycleTimeoutMs);
+    });
 
     try {
         const activeLineCount = Object.keys(this.state.lineVisibility).filter(k => this.state.lineVisibility[k] === true).length;
@@ -4392,7 +4433,11 @@ class BusMagoApp {
             ? this._batchAt
             : cycleStart - Math.max(1000, this.getRefreshIntervalMs() - 500));
         }
-        const requests = stopsList.map(code => this.fetchStopRuns(code, controller.signal));
+        this._testStop = stopsList[0] || null;
+        const requests = stopsList.map(code => Promise.race([
+            this.fetchStopRuns(code, controller.signal),
+            cut.then(() => this.staleRuns(this.state.stopCache.entries[code]))
+        ]));
 
         // Primo disegno anticipato: a mappa vuota (avvio, ripresa, refresh
         // manuale) le vetture compaiono appena rispondono capolinea e fermate
@@ -4414,9 +4459,14 @@ class BusMagoApp {
         // Il ciclo prosegue comunque (tracciati statici e ultima cache restano
         // disegnati) e l'errore viene sollevato solo prima di dichiararlo buono.
         // Finestra = TTL massimo possibile: una cache ancora valida conta come fresca.
+        // Se invece almeno metà delle fermate è stata rifiutata in questo ciclo e
+        // nessuna ha risposto, la cache non conta: è già un errore.
+        const entryOf = c => this.state.stopCache.entries[c] || {};
         const freshSince = cycleStart - CONFIG.CACHE.STOP_RUNS_TTL_MS;
+        const refused = stopsList.filter(c => entryOf(c).failedAt >= cycleStart).length * 2 >= stopsList.length
+          && !stopsList.some(c => entryOf(c).okAt >= cycleStart);
         const noFreshData = stopsList.length > 0
-          && !stopsList.some(c => ((this.state.stopCache.entries[c] || {}).okAt || 0) >= freshSince);
+          && (refused || !stopsList.some(c => (entryOf(c).okAt || 0) >= freshSince));
 
         // Map results
         const stopDataMap = {};
@@ -4478,18 +4528,7 @@ class BusMagoApp {
         completed = true;
 
     } catch (err) {
-        this.state.updateStatus.lastErrorAt = Date.now();
-        this.state.updateStatus.lastErrorMessage = (err && err.message) ? String(err.message) : 'Errore di connessione';
-        if (DEBUG) console.error("Errore aggiornamento dati", err);
-        // Dopo qualche errore consecutivo (anti-flap sul singolo timeout) il
-        // toast temporaneo lascia il posto al banner persistente.
-        this.state.connection.consecutiveErrors++;
-        if (this.state.connection.consecutiveErrors >= 3) {
-          this.showConnectionBanner();
-        } else if (!this.isConnectionBannerVisible()) {
-          this.showToast("Errore di connessione. Riprovo...", "error");
-        }
-        this.renderInfoPanel();
+        this.noteRefreshError(err);
     } finally {
         clearTimeout(cycleDeadline);
         // Solo il ciclo più recente chiude e riprogramma: un ciclo superato
@@ -4499,6 +4538,7 @@ class BusMagoApp {
           this.state.refreshControl.inFlight = false;
           this.compactStopCache();
           this.scheduleAfterSweep(completed, cutOff);
+          if (!this._continuations) controller.abort();
         }
     }
   }
