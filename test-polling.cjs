@@ -447,6 +447,18 @@ const resetCycleState = () => {
   await app.refreshData();
   assert.equal(app.state.connection.consecutiveErrors, 1, 'un ciclo senza risposte TPL resta un errore');
   assert(app.state.lastEnrichedBuses.some(b => b.vehicle === 'H1' && b.provisional));
+  // con l'API in errore nemmeno la vettura seguita insiste
+  let fastAsked = 0;
+  app.getFastBus = () => ({});
+  app.refreshFastVehicle = async () => { fastAsked++; };
+  await app.fastTick();
+  assert.equal(fastAsked, 0);
+  app.state.connection.consecutiveErrors = 0;
+  await app.fastTick();
+  assert.equal(fastAsked, 1);
+  app.state.connection.consecutiveErrors = 1;
+  delete app.getFastBus;
+  delete app.refreshFastVehicle;
   // e la prova su una fermata sola continua ad aggiornare le posizioni di riserva
   app.state.lastEnrichedBuses = [];
   await app.probeTick();

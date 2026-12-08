@@ -3957,7 +3957,7 @@ class BusMagoApp {
 
   // Ciclo a parte: un giro completo può durare molti secondi.
   async fastTick() {
-    if (document.hidden || this._fastBusy || !this.getFastBus()) return;
+    if (document.hidden || this._fastBusy || this.state.connection.consecutiveErrors || !this.getFastBus()) return;
     this._fastBusy = true;
     const controller = new AbortController();
     const deadline = setTimeout(() => controller.abort(), CONFIG.REFRESH.PROBE_TIMEOUT_MS);
