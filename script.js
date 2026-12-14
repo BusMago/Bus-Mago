@@ -6629,6 +6629,13 @@ class BusMagoApp {
         rec.dispHeading = null;
         rec.heading = this.trackPointAt(geom, rec.s, rec.segIdx).heading;
         glide();
+      } else if (p.s - rec.s > 5) {
+        // Fix davanti al marker: si va subito sul punto vero (scivolando in
+        // GLIDE_S) invece di rincorrerlo con accelerazione limitata.
+        rec.s = p.s;
+        rec.segIdx = p.segIdx;
+        rec.v = Math.max(rec.v, rec.speed || 0);
+        glide();
       }
       rec.lastFixS = p.s;
       rec.lastFixAt = now;
