@@ -528,6 +528,66 @@ const resetCycleState = () => {
   assert(/^Preparati/.test(toasts[0]) && /^Scendi alla prossima/.test(toasts[1]) && /^Fermata raggiunta/.test(toasts[2]));
   assert.equal(app._onboard, null);
 
+  // --- corsa scaduta: TPL blocca il GPS, la vettura va segnalata
+  const wall = new Date();
+  const savedStart = fixture.entry[3];
+  fixture.entry[3] = wall.getHours() * 60 + wall.getMinutes() - 2 - Number(times[times.length - 1]);
+  const stuckCycle = () => app.renderCycle({ [endCode]: [place(5, 'LENTA')] }, app.state.refreshControl.requestSeq);
+  const slow = () => app.state.lastEnrichedBuses.find(b => b.vehicle === 'LENTA');
+  const aged = ms => { app._tplMoves.get('LENTA').at = Date.now() - ms; };
+  app._tripPos.clear();
+  await stuckCycle();
+  assert(!slow().frozen, 'appena vista, corsa finita da 2 minuti: può ancora muoversi');
+  aged(70000);
+  await stuckCycle();
+  assert(slow().frozen);
+  app.state.infoPanel.selectedBus = slow();
+  app.state.updateStatus.lastErrorAt = 0;
+  app.state.updateStatus.lastSuccessAt = Date.now();
+  assert.equal(app.getAgeBadgeState().text, '70s fa', 'età della posizione, non della risposta');
+  app.state.infoPanel.selectedBus = null;
+
+  // --- a bordo: il telefono sostituisce la posizione bloccata
+  app.startOnboard(slow(), String(fixture.pattern[14]));
+  const phoneAt = index => app.notePhonePosition(at(index).lat, at(index).lng, 10);
+  phoneAt(8);
+  assert.equal(slow().coords[0], at(5).lat, 'telefono più avanti ma non in viaggio: ignorato');
+  app.notePhonePosition(at(5).lat + 0.01, at(5).lng, 10);
+  assert.equal(app._phone, null, 'telefono fuori percorso: ignorato');
+  phoneAt(5);
+  assert(app._phone.locked && !slow().frozen);
+  app._phone.usedAt = 0;
+  app.state.anim.byKey = {};
+  phoneAt(8);
+  assert.equal(slow().coords[0], at(8).lat);
+  app.state.anim.byKey = {};
+  app.updateOnboard();
+  assert.equal(app._onboard.left, 6, 'fermate mancanti contate dal telefono');
+  await stuckCycle();
+  assert.equal(slow().coords[0], at(8).lat, 'la posizione bloccata non riporta indietro la vettura');
+  await render();
+  assert(slow() && !slow().carried, 'a bordo la vettura resta anche quando TPL la toglie');
+  // app aperta con la vettura già bloccata più indietro (viaggio del 15/12)
+  app._phone = null;
+  app._fastFixes.clear();
+  app.state.lastEnrichedBuses = [];
+  app._tripPos.clear();
+  await stuckCycle();
+  aged(70000);
+  phoneAt(7);
+  assert(!app._phone.locked);
+  const path = app.getTripPosition(slow());
+  app._phone.at -= 1000 * (path.stopS[8] - path.stopS[7]) ; // a piedi (1 m/s)
+  phoneAt(8);
+  assert(!app._phone.locked, 'a piedi non aggancia');
+  app._phone.at -= Math.max(10000, 1000 * (path.stopS[9] - path.stopS[8]) / 8); // in bus (8 m/s)
+  phoneAt(9);
+  assert(app._phone.locked);
+  assert.equal(slow().coords[0], at(9).lat);
+  app.endOnboard('');
+  app._phone = null;
+  fixture.entry[3] = savedStart;
+
   // --- direzione scelta: resta visibile anche quando nessuna vettura la percorre
   const dirs = app.state.directions;
   const code = fixture.lineCode;

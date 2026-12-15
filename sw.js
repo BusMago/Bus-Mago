@@ -1,5 +1,5 @@
 // Incrementa questo valore ad ogni deploy per invalidare la cache degli utenti
-const CACHE_NAME = 'bus-mago-cache-v28';
+const CACHE_NAME = 'bus-mago-cache-v29';
 
 // Immagini e font: cache-first (cambiano raramente, utili offline)
 const STATIC_IMAGES = [

@@ -75,6 +75,21 @@ const CONFIG = {
     STALE_MS: 60000,          // posizione vecchia: la barra lo dice
     LOST_MS: 4 * 60000
   },
+  FROZEN: {
+    // TPL FVG smette di aggiornare il GPS di una corsa 1-2 minuti dopo la sua
+    // fine PROGRAMMATA, anche se la vettura è in ritardo e ancora per strada:
+    // resta elencata, con i minuti che scendono, sempre nello stesso punto
+    // (misurato il 2026-12-15, 4 vetture su 4; BusOne ripete lo stesso punto).
+    AFTER_MS: 60000,          // posizione immobile a corsa scaduta = bloccata
+    END_GRACE_MIN: 3,         // mai vista muoversi: oltre questo è già bloccata
+    // A bordo il telefono è sulla vettura: il suo GPS la sostituisce.
+    PHONE_AFTER_MS: 45000,
+    PHONE_EVERY_MS: 7000,
+    PHONE_ACCURACY_M: 35,
+    PHONE_AHEAD_M: 2500,
+    PHONE_NEAR_M: 80,         // telefono accanto alla vettura: è a bordo
+    PHONE_MIN_MPS: 4          // ... o corre lungo il percorso (a piedi no)
+  },
   RATE: {
     // Tetto di richieste/secondo verso l'API realtime (mrcruns). Il rate-limiter
     // (_rateSlot) SPALMA le richieste di ogni ciclo a questa cadenza invece di
@@ -397,6 +412,8 @@ class BusMagoApp {
     this._sweepAt = 0;
     this._continuations = 0;
     this._fullPending = false;        // giro completo già richiesto
+    this._tplMoves = new Map();       // vettura -> ultimo spostamento visto su TPL { race, coords, at, moved }
+    this._phone = null;               // GPS del telefono a bordo { race, s, at, locked, usedAt }
     this._fastFixes = new Map();      // vettura -> ultimo fix Runs { race, coords, at }
     this._runsAskedAt = new Map();    // vettura -> ultima richiesta Runs
     this._fleetActive = 0;
@@ -2103,14 +2120,8 @@ class BusMagoApp {
   // Badge età dati condiviso (stesso markup del pannello vettura, aggiornato
   // in place da updateInfoAgeBadge).
   buildAgeBadgeHtml() {
-    const now = Date.now();
-    const lastSuccessAt = this.state.updateStatus.lastSuccessAt || 0;
-    const lastErrorAt = this.state.updateStatus.lastErrorAt || 0;
-    const isOffline = lastErrorAt > lastSuccessAt;
-    const ageSec = isOffline || !lastSuccessAt ? null : Math.max(0, Math.floor((now - lastSuccessAt) / 1000));
-    const ageText = isOffline ? 'offline' : `${ageSec === null ? '?' : ageSec}s fa`;
-    const ageTitle = isOffline ? 'Aggiornamento non riuscito: dati non aggiornati' : `Aggiornato ${ageSec}s fa`;
-    return `<span id="info-update-badge" class="info-age-badge ${isOffline ? 'info-age-badge--offline' : 'info-age-badge--online'}" title="${this.escapeHtmlAttribute(ageTitle)}">${ageText}</span>`;
+    const age = this.getAgeBadgeState();
+    return `<span id="info-update-badge" class="info-age-badge ${age.offline ? 'info-age-badge--offline' : 'info-age-badge--online'}" title="${this.escapeHtmlAttribute(age.title)}">${age.text}</span>`;
   }
 
   buildStopPanelHtml() {
@@ -3129,6 +3140,7 @@ class BusMagoApp {
         lastLon = lon;
         // Copia nello state: serve alla riga "Distanza da te" del pannello.
         this.state.userLocation = { lat, lon, accuracy };
+        this.notePhonePosition(lat, lon, accuracy);
 
         if (userMarker) {
           userMarker.setLatLng([lat, lon]);
@@ -4049,6 +4061,8 @@ class BusMagoApp {
     const bus = buses[index];
     if (!bus || bus.race !== race || bus.layover) return;
     let coords = [Number(run.Latitude.toFixed(6)), Number(run.Longitude.toFixed(6))];
+    this.noteTplPosition(bus, coords);
+    if (this.isPhoneDriving(bus)) return;
     // Stesso punto a meno dell'arrotondamento diverso fra i due endpoint.
     if (this.haversineMeters(coords[0], coords[1], bus.coords[0], bus.coords[1]) < 3) coords = bus.coords;
     const now = Date.now();
@@ -4061,6 +4075,15 @@ class BusMagoApp {
       const p = this.projectNear(rec.geom, coords[0], coords[1], rec.lastFixS, CONFIG.RUNS.MAX_JUMP_M, CONFIG.ANIM.OFF_ROUTE_M);
       if (p.distM <= CONFIG.ANIM.OFF_ROUTE_M && p.s < rec.lastFixS - 5) return;
     }
+    this.applyPosition(bus, coords);
+  }
+
+  // Posizione nuova di una vettura già sulla mappa (Runs o telefono a bordo).
+  applyPosition(bus, coords) {
+    const key = bus.key;
+    const now = Date.now();
+    const buses = this.state.lastEnrichedBuses;
+    const index = buses.indexOf(bus);
     this._fastFixes.set(bus.vehicle, { race: bus.race, coords, at: now });
     this._tplSeenAt[bus.vehicle] = now;
     // Solo la posizione: minuti e ritardo restano quelli di mrcruns, con il
@@ -4075,6 +4098,86 @@ class BusMagoApp {
     if (isSelected) this.noteSelectedUpdate(updated);
     if (this._onboard && this._onboard.vehicle === key) this.updateOnboard();
     this.renderSheet();
+  }
+
+  // ===== Posizioni bloccate a corsa scaduta =====
+
+  // Quando TPL ha mostrato l'ultima volta la vettura in un punto diverso.
+  noteTplPosition(bus, coords) {
+    const last = this._tplMoves.get(bus.vehicle);
+    const same = last && last.race === bus.race;
+    if (same && this.haversineMeters(last.coords[0], last.coords[1], coords[0], coords[1]) < 3) return;
+    this._tplMoves.set(bus.vehicle, { race: bus.race, coords, at: Date.now(), moved: !!same });
+  }
+
+  isFrozen(bus) {
+    const move = this._tplMoves.get(bus.vehicle);
+    if (!move || move.race !== bus.race || bus.provisional || bus.layover || this.isPhoneDriving(bus)) return false;
+    const match = this.getStaticTripMatch(bus);
+    if (!match) return false;
+    const now = new Date();
+    const late = this.minuteDiff(now.getHours() * 60 + now.getMinutes(), match.startMinute + Number(match.timePattern[match.timePattern.length - 1]));
+    if (late < 0 || (now - move.at < CONFIG.FROZEN.AFTER_MS && (move.moved || late < CONFIG.FROZEN.END_GRACE_MIN))) return false;
+    const pos = this.getTripPosition(bus);
+    return !pos || pos.geom.total - pos.s > CONFIG.LAYOVER.NEAR_END_M; // in fondo è arrivata, non bloccata
+  }
+
+  // Il marker della vettura su cui si viaggia segue adesso il telefono.
+  isPhoneDriving(bus) {
+    const phone = this._phone;
+    const move = this._tplMoves.get(bus.vehicle);
+    return !!(phone && this._onboard && this._onboard.vehicle === bus.key && phone.race === bus.race
+      && Date.now() - phone.usedAt < CONFIG.RUNS.HOLD_BEHIND_MS
+      && move && Date.now() - move.at >= CONFIG.FROZEN.PHONE_AFTER_MS);
+  }
+
+  // A bordo, con la posizione TPL bloccata: la vettura è dov'è il telefono.
+  // Vale solo se il telefono sta viaggiando sul percorso della corsa, davanti
+  // all'ultima posizione nota: chi aspetta alla fermata non la tira a sé.
+  notePhonePosition(lat, lon, accuracy) {
+    const F = CONFIG.FROZEN;
+    const bus = this._onboard && (this.state.lastEnrichedBuses || []).find(b => b.key === this._onboard.vehicle);
+    if (!bus || bus.race !== this._onboard.race || bus.provisional || bus.layover || !(accuracy <= F.PHONE_ACCURACY_M)) return;
+    const pos = this.getTripPosition(bus);
+    if (!pos) return;
+    const now = Date.now();
+    const here = this.projectNear(pos.geom, lat, lon, pos.s, F.PHONE_AHEAD_M, CONFIG.ANIM.OFF_ROUTE_M);
+    if (here.distM > CONFIG.ANIM.OFF_ROUTE_M) { this._phone = null; return; }
+    if (!this._phone || this._phone.race !== bus.race) this._phone = { race: bus.race, s: here.s, at: now, locked: false, usedAt: 0 };
+    const phone = this._phone;
+    if (this.haversineMeters(lat, lon, bus.coords[0], bus.coords[1]) <= F.PHONE_NEAR_M) phone.locked = true;
+    if (now - phone.at >= 10000) {
+      const mps = (here.s - phone.s) / ((now - phone.at) / 1000);
+      if (mps >= F.PHONE_MIN_MPS && mps <= 2 * CONFIG.ANIM.MAX_SPEED_MPS) phone.locked = true;
+      phone.s = here.s;
+      phone.at = now;
+    }
+    const move = this._tplMoves.get(bus.vehicle);
+    const stuck = this.isFrozen(bus) || (move && now - move.at >= F.PHONE_AFTER_MS);
+    if (!phone.locked || !stuck || here.s < pos.s - 60 || here.s - pos.s > F.PHONE_AHEAD_M || now - phone.usedAt < F.PHONE_EVERY_MS) return;
+    phone.usedAt = now;
+    // Fermi, il GPS oscilla: il marker non arretra.
+    this.applyPosition(bus, here.s > pos.s ? [lat, lon] : bus.coords);
+  }
+
+  // Età mostrata nel pannello: per una vettura è quella della sua posizione,
+  // non dell'ultima risposta del server (che può riguardare altre fermate).
+  getAgeBadgeState() {
+    const { lastSuccessAt, lastErrorAt } = this.state.updateStatus;
+    if ((lastErrorAt || 0) > (lastSuccessAt || 0)) {
+      return { offline: true, text: 'offline', title: 'Aggiornamento non riuscito: dati non aggiornati' };
+    }
+    const bus = this.state.stopPanel.code ? null : this.state.infoPanel.selectedBus;
+    let at = lastSuccessAt || 0;
+    if (bus && bus.provisional) at = (this._busone.hints.get(String(bus.vehicle)) || {}).at || 0;
+    else if (bus && !bus.layover) {
+      const move = this._tplMoves.get(bus.vehicle);
+      at = this.isPhoneDriving(bus) ? this._phone.usedAt : move ? move.at : at;
+    }
+    if (!at) return { offline: false, text: '?', title: 'Età del dato sconosciuta' };
+    const sec = Math.max(0, Math.floor((Date.now() - at) / 1000));
+    const text = sec < 100 ? `${sec}s fa` : `${Math.round(sec / 60)} min fa`;
+    return { offline: !!(bus && bus.frozen), text, title: `${bus ? 'Ultimo cambio di posizione' : 'Aggiornato'}: ${text}` };
   }
 
   noteSelectedUpdate(bus) {
@@ -4592,6 +4695,7 @@ class BusMagoApp {
     if (still) delete this.state.anim.byKey[key];
     if (animHeading != null) heading = animHeading;
     b.targetStop = still ? null : this.computeTargetStop(b);
+    b.frozen = this.isFrozen(b);
 
     this.state.vehicleState[key] = {
       lat: b.coords[0],
@@ -4675,6 +4779,8 @@ class BusMagoApp {
         if (delta > 0 || (delta === 0 && b.seenAt > existing.seenAt)) byVehicle[k] = b;
     });
 
+    Object.values(byVehicle).forEach(b => { if (b.vehicle) this.noteTplPosition(b, b.coords); });
+
     // Vettura vista al ciclo scorso e assente in questo: resta un ciclo alla
     // posizione nota (mrcruns ha buchi, e il polling mirato perde la vettura
     // quando cambia corsa al capolinea). La linea va in recupero e al ciclo
@@ -4684,6 +4790,11 @@ class BusMagoApp {
     (this.state.lastEnrichedBuses || []).forEach(p => {
         if (!p.vehicle || p.provisional || byVehicle[p.vehicle]) return;
         if (!this.isLineTracked(p.lineCode)) return;
+        // TPL toglie la corsa scaduta, ma chi è a bordo la sta ancora usando.
+        if (this.isPhoneDriving(p)) {
+            const pos = this.getTripPosition(p);
+            if (pos && pos.geom.total - pos.s > 50) { byVehicle[p.vehicle] = { ...p, carried: false }; return; }
+        }
         const layover = p.layover ? p : this.startLayover(p);
         if (layover) { byVehicle[p.vehicle] = layover; return; }
         if (p.carried) return;
@@ -5061,7 +5172,7 @@ class BusMagoApp {
           opacity = 0.35;
         }
         // Posizione da BusOne (ritardata) o sosta al capolinea: marker attenuato.
-        if (b.provisional || b.layover) opacity *= 0.55;
+        if (b.provisional || b.layover || b.frozen) opacity *= 0.55;
         const heading = typeof b.heading === 'number' ? b.heading : 0;
         const hasHeading = typeof b.heading === 'number';
         // Selezione: bordo giallo segnale (lo stesso dello stato attivo in UI).
@@ -5326,29 +5437,11 @@ class BusMagoApp {
     const badge = vehicleRoot.querySelector('#info-update-badge');
     if (!badge) return;
 
-    const now = Date.now();
-    const lastSuccessAt = this.state.updateStatus.lastSuccessAt || 0;
-    const lastErrorAt = this.state.updateStatus.lastErrorAt || 0;
-    const isOffline = lastErrorAt > lastSuccessAt;
-
-    badge.classList.toggle('info-age-badge--offline', isOffline);
-    badge.classList.toggle('info-age-badge--online', !isOffline);
-
-    if (isOffline) {
-      badge.textContent = 'offline';
-      badge.title = 'Aggiornamento non riuscito: dati non aggiornati';
-      return;
-    }
-
-    const ageSec = lastSuccessAt ? Math.max(0, Math.floor((now - lastSuccessAt) / 1000)) : null;
-    badge.textContent = `${ageSec === null ? '?' : ageSec}s fa`;
-    if (lastSuccessAt) {
-      const dt = new Date(lastSuccessAt);
-      const hh = String(dt.getHours()).padStart(2, '0');
-      const mm = String(dt.getMinutes()).padStart(2, '0');
-      const ss = String(dt.getSeconds()).padStart(2, '0');
-      badge.title = `Aggiornato ${ageSec}s fa (${hh}:${mm}:${ss})`;
-    }
+    const age = this.getAgeBadgeState();
+    badge.classList.toggle('info-age-badge--offline', age.offline);
+    badge.classList.toggle('info-age-badge--online', !age.offline);
+    badge.textContent = age.text;
+    badge.title = age.title;
   }
 
   updateInfoFromTrack(lineConf, direction) {
@@ -5537,7 +5630,7 @@ class BusMagoApp {
     const timetableKey = this.getTimetableKey(bus);
     const timetable = timetableKey ? this.state.timetables.entries[timetableKey] : null;
     const timetableSig = timetable ? `${timetable.status}:${timetable.stops ? timetable.stops.length : 0}` : 'none';
-    return `B:${bus.key || ''}|${bus.lineCode || ''}|${bus.destination || ''}|${bus.departure || ''}|${bus.race || ''}|${bus.vehicle || ''}|${bus.note || ''}|${bus.arrivalRaw || ''}|${this.getVehicleSpeedText(bus.key) || ''}|${this.getVehicleDistanceText(bus) || ''}|${timetableSig}|${bus.layover ? bus.layover.nextAt || 'sosta' : ''}`;
+    return `B:${bus.key || ''}|${bus.lineCode || ''}|${bus.destination || ''}|${bus.departure || ''}|${bus.race || ''}|${bus.vehicle || ''}|${bus.note || ''}|${bus.arrivalRaw || ''}|${this.getVehicleSpeedText(bus.key) || ''}|${this.getVehicleDistanceText(bus) || ''}|${timetableSig}|${bus.layover ? bus.layover.nextAt || 'sosta' : ''}|${bus.frozen ? 'bloccata' : ''}`;
   }
 
   getForcedDeparturesFilter() {
@@ -5681,13 +5774,21 @@ class BusMagoApp {
     if (!ahead || !ahead.stops.length) return '';
 
     const delay = this.computeDelayMinutes(bus);
-    const rowsHtml = ahead.stops.slice(0, 5).map((item, idx) => {
+    // Posizione bloccata: le fermate già passate si riconoscono dall'orario
+    // stimato, e le distanze non valgono più.
+    const now = new Date();
+    const nowMinute = now.getHours() * 60 + now.getMinutes();
+    const stops = bus.frozen
+      ? ahead.stops.filter(s => !Number.isFinite(s.scheduledMinute) || this.minuteDiff(s.scheduledMinute + (delay || 0), nowMinute) >= 0)
+      : ahead.stops;
+    if (!stops.length) return '';
+    const rowsHtml = stops.slice(0, 5).map((item, idx) => {
       const isFirst = idx === 0;
       return `
         <button type="button" class="vehicle-stop-row ${isFirst ? 'vehicle-stop-row--next' : ''}" data-stop-code="${this.escapeHtmlAttribute(item.stop.code)}" data-stop-name="${this.escapeHtmlAttribute(item.stop.name)}" title="Vedi arrivi a ${this.escapeHtmlAttribute(item.stop.name)}">
           <div class="vehicle-stop-dot ${isFirst ? 'vehicle-stop-dot--next' : ''}"></div>
           <div class="vehicle-stop-name">${this.escapeHtmlAttribute(item.stop.name)}</div>
-          <div class="vehicle-stop-eta">${this.escapeHtmlAttribute(this.getStopEtaLabel(bus, item, delay))} · ${this.escapeHtmlAttribute(this.formatDistance(item.remDist))}</div>
+          <div class="vehicle-stop-eta">${this.escapeHtmlAttribute(this.getStopEtaLabel(bus, item, delay))}${bus.frozen ? '' : ` · ${this.escapeHtmlAttribute(this.formatDistance(item.remDist))}`}</div>
         </button>
       `;
     }).join('');
@@ -5921,7 +6022,7 @@ class BusMagoApp {
     const trip = this._onboard;
     if (!trip) return;
     const bus = (this.state.lastEnrichedBuses || []).find(b => b.key === trip.vehicle);
-    const live = bus && !bus.provisional && !bus.carried;
+    const live = bus && !bus.provisional && !bus.carried && !bus.frozen;
     if (live && (bus.layover || bus.race !== trip.race)) {
       this.hapticFeedback([400, 150, 400]);
       this.endOnboard('Corsa finita: sei al capolinea');
@@ -6122,8 +6223,8 @@ class BusMagoApp {
     const collapseIcon = collapsed ? UI_ICONS.down : UI_ICONS.up;
     const collapseLabel = collapsed ? 'Espandi info vettura' : 'Comprimi info vettura';
     const delayBadge = this.getDelayBadge(bus);
-    const speedText = this.getVehicleSpeedText(bus.key);
-    const distText = this.getVehicleDistanceText(bus);
+    const speedText = bus.frozen ? null : this.getVehicleSpeedText(bus.key);
+    const distText = bus.frozen ? null : this.getVehicleDistanceText(bus);
 
     const statChip = (label, value) => `
           <div class="info-stat">
@@ -6160,6 +6261,7 @@ class BusMagoApp {
         <div class="info-stats" style="${collapseBodyStyle}">${statsHtml}
         </div>
         ${bus.note ? `<div class="info-note" style="${collapseBodyStyle}"><span class="note-tag">Nota</span><span>${this.escapeHtmlAttribute(bus.note)}</span></div>` : ''}
+        ${bus.frozen ? `<div class="info-note" style="${collapseBodyStyle}"><span class="note-tag">Nota</span><span>Posizione bloccata: TPL FVG non aggiorna più il GPS dopo la fine prevista della corsa. Il bus è probabilmente più avanti.</span></div>` : ''}
         ${bus.layover ? `<div class="info-layover" style="${collapseBodyStyle}"><strong>${this.escapeHtmlAttribute(bus.layover.stopName)}</strong>${this.escapeHtmlAttribute(this.getLayoverText(bus))}</div>` : ''}
         ${this.buildVehicleActionsHtml(bus, collapseBodyStyle)}
         ${this.buildVehicleUpcomingStopsHtml(bus, collapseBodyStyle)}
